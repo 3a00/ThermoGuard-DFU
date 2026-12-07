@@ -1,0 +1,26 @@
+{
+  "phase": "phase2_swin",
+  "checkpoint_scope": "overall",
+  "checkpoint_epoch": 18,
+  "stage_provenance": "Stage B (Selective Fine-Tuning, Epoch 10/45)",
+  "total_test_feet": 52,
+  "total_test_subjects": 26,
+  "test_accuracy": 0.711538,
+  "test_weighted_f1": 0.707072,
+  "test_macro_f1": 0.725763,
+  "high_severity_recall_pct": 45.83,
+  "low_severity_recall_pct": 85.71,
+  "healthy_recall_pct": 100.0,
+  "total_errors": 15,
+  "under_estimation_errors": 15,
+  "over_estimation_errors": 0,
+  "under_estimation_rate_pct": 100.0,
+  "anti_mirror_balanced_gate": false,
+  "beats_phase1_1_baseline_gate": false,
+  "subject_level": {
+    "both_feet_correct": 16,
+    "both_feet_wrong": 5,
+    "split_discordant": 5,
+    "subject_accuracy_pct": 61.54
+  }
+}

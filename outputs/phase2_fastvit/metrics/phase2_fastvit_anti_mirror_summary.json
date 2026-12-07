@@ -1,0 +1,26 @@
+{
+  "phase": "phase2_fastvit",
+  "checkpoint_scope": "overall",
+  "checkpoint_epoch": 9,
+  "stage_provenance": "Stage B (Selective Fine-Tuning, Epoch 1/45)",
+  "total_test_feet": 52,
+  "total_test_subjects": 26,
+  "test_accuracy": 0.576923,
+  "test_weighted_f1": 0.474916,
+  "test_macro_f1": 0.42236,
+  "high_severity_recall_pct": 100.0,
+  "low_severity_recall_pct": 0.0,
+  "healthy_recall_pct": 42.86,
+  "total_errors": 22,
+  "under_estimation_errors": 1,
+  "over_estimation_errors": 21,
+  "under_estimation_rate_pct": 4.55,
+  "anti_mirror_balanced_gate": true,
+  "beats_phase1_1_baseline_gate": true,
+  "subject_level": {
+    "both_feet_correct": 15,
+    "both_feet_wrong": 11,
+    "split_discordant": 0,
+    "subject_accuracy_pct": 57.69
+  }
+}

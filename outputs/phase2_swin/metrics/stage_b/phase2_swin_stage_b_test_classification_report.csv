@@ -1,0 +1,7 @@
+class,precision,recall,f1,support
+Healthy,0.875,1.0,0.933333,14
+Low_Severity,0.48,0.857143,0.615385,14
+High_Severity,1.0,0.458333,0.628571,24
+accuracy,,,0.711538,52
+macro avg,0.785,0.771825,0.725763,52
+weighted avg,0.826346,0.711538,0.707072,52

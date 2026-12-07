@@ -1,0 +1,26 @@
+{
+  "phase": "phase2_fastvit",
+  "checkpoint_scope": "stage_a",
+  "checkpoint_epoch": 5,
+  "stage_provenance": "Stage A (Linear Probe / Backbone Frozen, Epoch 5/8)",
+  "total_test_feet": 52,
+  "total_test_subjects": 26,
+  "test_accuracy": 0.615385,
+  "test_weighted_f1": 0.518121,
+  "test_macro_f1": 0.470353,
+  "high_severity_recall_pct": 95.83,
+  "low_severity_recall_pct": 0.0,
+  "healthy_recall_pct": 64.29,
+  "total_errors": 20,
+  "under_estimation_errors": 3,
+  "over_estimation_errors": 17,
+  "under_estimation_rate_pct": 15.0,
+  "anti_mirror_balanced_gate": true,
+  "beats_phase1_1_baseline_gate": true,
+  "subject_level": {
+    "both_feet_correct": 15,
+    "both_feet_wrong": 9,
+    "split_discordant": 2,
+    "subject_accuracy_pct": 57.69
+  }
+}
