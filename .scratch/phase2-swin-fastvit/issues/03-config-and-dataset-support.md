@@ -6,7 +6,7 @@
 
 **Type:** task
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Design contract:**
 - **`config.yaml` — `phase2_swin:` block:**
@@ -28,8 +28,8 @@
   - Read `in_channels = cfg.get('in_channels', 3)` so channel replication (`tensor.repeat(self.in_channels, 1, 1)` when `> 1`) is config-driven rather than hardcoded to `3`.
   - Reuse the locked bilinear resize + hard NEAREST original-array binary mask + dynamic 3-class `SEVERITY_MAP` pipeline for `'2_swin'` and `'2_fastvit'`.
 
-- [ ] `config.yaml` updated with complete `phase2_swin:` block (zero hardcoded training/input/eval/output paths left to scripts)
-- [ ] `config.yaml` updated with complete `phase2_fastvit:` block (`resize_h: 256`, `resize_w: 128`, zero padding, `drop_last: true`, segregated `outputs/phase2_fastvit/` paths)
-- [ ] Existing `config.yaml` blocks (`data`, `tci`, `preprocessing`, `training`, `phase0_outputs`, `phase1_0`, `phase1_1`, `phase1_2`, `phase2`, `phase3`) left completely intact
-- [ ] `src/datasets/thermal_dataset.py` extended to support `phase='2_swin'` and `phase='2_fastvit'` and config-driven `in_channels`
-- [ ] `python src/datasets/thermal_dataset.py` runs cleanly and logs verified shapes for `'1_0'`, `'1_1'`, `'1_2'`, `'2'`, `'2_swin'` (`[3, 224, 112]`), and `'2_fastvit'` (`[3, 256, 128]`)
+- [x] `config.yaml` updated with complete `phase2_swin:` block (zero hardcoded training/input/eval/output paths left to scripts)
+- [x] `config.yaml` updated with complete `phase2_fastvit:` block (`resize_h: 256`, `resize_w: 128`, zero padding, `drop_last: true`, segregated `outputs/phase2_fastvit/` paths)
+- [x] Existing `config.yaml` blocks (`data`, `tci`, `preprocessing`, `training`, `phase0_outputs`, `phase1_0`, `phase1_1`, `phase1_2`, `phase2`, `phase3`) left completely intact
+- [x] `src/datasets/thermal_dataset.py` extended to support `phase='2_swin'` and `phase='2_fastvit'` and config-driven `in_channels`
+- [x] `python src/datasets/thermal_dataset.py` runs cleanly and logs verified shapes for `'1_0'`, `'1_1'`, `'1_2'`, `'2'`, `'2_swin'` (`[3, 224, 112]`), and `'2_fastvit'` (`[3, 256, 128]`)

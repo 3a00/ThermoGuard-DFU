@@ -5,27 +5,22 @@ Import from any script:
     from datasets.thermal_dataset import CLASS_NAMES_3, SEVERITY_MAP   # Phase 1.1+
     from datasets.thermal_dataset import build_tta_transforms           # Phase 1.2+
 
-Supports three phase pipelines via the `phase` parameter:
+Supports six phase pipelines via the `phase` parameter:
 
   phase='1_0'  (default):
     - Deterministic NEAREST resize to (resize_h, resize_w) from config['phase1_0'].
     - 6-class labels: Healthy, DM_Grade0, DM_Grade1, DM_Grade2, DM_Grade3, DM_Grade4.
     - On-the-fly augmentation (train split only) using Phase 1.0 config.
 
-  phase='1_1':
+  phase='1_1' / '1_2' / '2' / '2_swin' / '2_fastvit':
     - Binary mask derived from original 128x64 array (arr > 0.0), NEAREST-resized to
       (resize_h, resize_w) -- stays hard/binary, no blending.
     - Bilinear resize of temperature values to (resize_h, resize_w).
     - Mask applied: tensor = tensor * mask_resized (background exactly 0.0).
+    - Config-driven channel replication via `in_channels` (default 3).
     - 3-class severity labels via SEVERITY_MAP:
         Healthy -> 0, DM_Grade0/1/2 -> 1 (Low_Severity), DM_Grade3/4 -> 2 (High_Severity)
-    - On-the-fly augmentation (train split only) using Phase 1.1 config.
-
-  phase='1_2':
-    - Identical preprocessing pipeline to phase='1_1' (bilinear + NEAREST mask).
-    - Reads resize_h, resize_w and augmentation params from config['phase1_2'].
-    - 3-class severity labels (same SEVERITY_MAP as Phase 1.1).
-    - On-the-fly augmentation (train split only) using Phase 1.2 config.
+    - On-the-fly augmentation (train split only) using the matching phase config.
 
 Augmentation notes (all phases):
   - RandomHorizontalFlip: DISABLED. Left feet flipped canonically in Phase 0.7.
@@ -76,6 +71,20 @@ def project_path(relative: str) -> str:
 
 with open(project_path('config.yaml')) as _f:
     _CFG = yaml.safe_load(_f)
+
+# ---------------------------------------------------------------------------
+# Phase configuration lookup
+# ---------------------------------------------------------------------------
+
+PHASE_CONFIG_MAP = {
+    '1_0': 'phase1_0',
+    '1_1': 'phase1_1',
+    '1_2': 'phase1_2',
+    '2': 'phase2',
+    '2_swin': 'phase2_swin',
+    '2_fastvit': 'phase2_fastvit',
+}
+
 
 # ---------------------------------------------------------------------------
 # Class label definitions
@@ -182,9 +191,8 @@ class ThermalDataset(Dataset):
         split:         One of 'train', 'val', 'test'.
         manifest_path: Path to preprocessing_manifest.csv (Phase 0.7, read-only).
         augment:       If True, apply on-the-fly augmentations. Forced False for val/test.
-        phase:         '1_0' (default) or '1_1'. Controls resize mode and label mapping.
-                       '1_0': NEAREST resize, 6-class labels.
-                       '1_1': Bilinear resize + NEAREST mask from original, 3-class labels.
+        phase:         One of '1_0', '1_1', '1_2', '2', '2_swin', '2_fastvit'.
+                       Controls resize mode, resolution, channels, and label mapping.
     """
 
     def __init__(
@@ -197,21 +205,31 @@ class ThermalDataset(Dataset):
         """Load and filter manifest rows for the specified split."""
         if split not in ('train', 'val', 'test'):
             raise ValueError(f"split must be 'train', 'val', or 'test', got '{split}'.")
-        if phase not in ('1_0', '1_1', '1_2', '2'):
-            raise ValueError(f"phase must be '1_0', '1_1', '1_2', or '2', got '{phase}'.")
+        if phase not in PHASE_CONFIG_MAP:
+            valid_phases = ', '.join(f"'{key}'" for key in PHASE_CONFIG_MAP)
+            raise ValueError(f"phase must be one of ({valid_phases}), got '{phase}'.")
         self.split = split
         self.phase = phase
         self.augment = augment and (split == 'train')
         df = pd.read_csv(manifest_path)
         self.df = df[df['split'] == split].reset_index(drop=True)
-        cfg_key = {'1_0': 'phase1_0', '1_1': 'phase1_1', '1_2': 'phase1_2', '2': 'phase2'}[phase]
+        cfg_key = PHASE_CONFIG_MAP[phase]
         cfg = _CFG[cfg_key]
         self.resize_h: int = cfg['resize_h']
         self.resize_w: int = cfg['resize_w']
+        self.in_channels: int = int(cfg.get('in_channels', 3))
+        if self.in_channels < 1:
+            raise ValueError(f"in_channels must be >= 1, got {self.in_channels}.")
+        self.normalize_mean_std: bool = bool(cfg.get('normalize_mean_std', False))
+        if self.normalize_mean_std:
+            raise ValueError(
+                "normalize_mean_std=True is not supported; physical [0, 1] scale is "
+                "locked to preserve 0.0 masked background pixels."
+            )
         self.transforms = _build_train_transforms(cfg) if self.augment else None
         logging.info(
-            'ThermalDataset [%s] phase=%s: %d samples, augment=%s, resize=(%d, %d)',
-            split, phase, len(self.df), self.augment, self.resize_h, self.resize_w,
+            'ThermalDataset [%s] phase=%s: %d samples, augment=%s, resize=(%d, %d), in_channels=%d',
+            split, phase, len(self.df), self.augment, self.resize_h, self.resize_w, self.in_channels,
         )
 
     def __len__(self) -> int:
@@ -222,15 +240,15 @@ class ThermalDataset(Dataset):
         """Load array, resize, replicate channels, optionally augment.
 
         Phase 1.0 pipeline:
-            Load -> NEAREST resize -> 3-channel replicate -> augment -> 6-class label.
+            Load -> NEAREST resize -> channel replicate -> augment -> 6-class label.
 
-        Phase 1.1 pipeline:
+        Phase 1.1+ / Phase 2 pipelines:
             Load -> NEAREST mask from original -> Bilinear resize -> apply mask ->
-            3-channel replicate -> augment -> 3-class severity label.
+            channel replicate -> augment -> 3-class severity label.
 
         Returns:
-            tensor: (3, resize_h, resize_w) float32 in [0, 1].
-            label:  Integer class index (0-5 for phase 1_0, 0-2 for phase 1_1).
+            tensor: (in_channels, resize_h, resize_w) float32 in [0, 1].
+            label:  Integer class index (0-5 for phase 1_0, 0-2 for 3-class phases).
         """
         row = self.df.iloc[idx]
         arr = np.load(project_path(row['array_output']))  # (128, 64) float32
@@ -244,7 +262,7 @@ class ThermalDataset(Dataset):
             )  # (1, resize_h, resize_w)
             label = CLASS_INDEX_MAP[row['model_class']]
 
-        else:  # phase == '1_1' or '1_2' -- identical preprocessing pipeline
+        else:  # phases '1_1', '1_2', '2', '2_swin', '2_fastvit' -- bilinear + NEAREST mask
             # Step 1: Binary mask from ORIGINAL array (arr > 0.0), NEAREST-resized.
             # Phase 0.7 pinned background to exactly 0.0 -- inheriting that segmentation.
             # NEAREST keeps the mask hard/binary (no blending).
@@ -271,7 +289,8 @@ class ThermalDataset(Dataset):
             # Step 4: Dynamic 3-class severity label (Phase 0 files untouched).
             label = SEVERITY_MAP[row['model_class']]
 
-        tensor = tensor.repeat(3, 1, 1)  # (3, resize_h, resize_w)
+        if self.in_channels > 1:
+            tensor = tensor.repeat(self.in_channels, 1, 1)  # (in_channels, resize_h, resize_w)
 
         if self.transforms is not None:
             tensor = self.transforms(tensor)
@@ -281,24 +300,29 @@ class ThermalDataset(Dataset):
 
 if __name__ == '__main__':
     manifest = project_path(_CFG['phase0_outputs']['preprocessing_manifest'])
-    logging.info('--- Phase 1.0 pipeline ---')
-    for split in ('train', 'val', 'test'):
-        ds = ThermalDataset(split, manifest, augment=(split == 'train'), phase='1_0')
-        img, lbl = ds[0]
-        logging.info('  [%s] shape=%s  label=%d (%s)', split, img.shape, lbl, CLASS_NAMES[lbl])
-    logging.info('--- Phase 1.1 pipeline ---')
-    for split in ('train', 'val', 'test'):
-        ds = ThermalDataset(split, manifest, augment=(split == 'train'), phase='1_1')
-        img, lbl = ds[0]
-        logging.info('  [%s] shape=%s  label=%d (%s)', split, img.shape, lbl, CLASS_NAMES_3[lbl])
-    logging.info('--- Phase 1.2 pipeline ---')
-    for split in ('train', 'val', 'test'):
-        ds = ThermalDataset(split, manifest, augment=(split == 'train'), phase='1_2')
-        img, lbl = ds[0]
-        logging.info('  [%s] shape=%s  label=%d (%s)', split, img.shape, lbl, CLASS_NAMES_3[lbl])
+    phase_specs = [
+        ('Phase 1.0 pipeline', '1_0', CLASS_NAMES),
+        ('Phase 1.1 pipeline', '1_1', CLASS_NAMES_3),
+        ('Phase 1.2 pipeline', '1_2', CLASS_NAMES_3),
+        ('Phase 2 ViT pipeline', '2', CLASS_NAMES_3),
+        ('Phase 2 Swin pipeline', '2_swin', CLASS_NAMES_3),
+        ('Phase 2 FastViT pipeline', '2_fastvit', CLASS_NAMES_3),
+    ]
+    for title, phase_name, label_names in phase_specs:
+        logging.info('--- %s ---', title)
+        for split in ('train', 'val', 'test'):
+            ds = ThermalDataset(split, manifest, augment=(split == 'train'), phase=phase_name)
+            img, lbl = ds[0]
+            logging.info('  [%s] shape=%s  label=%d (%s)', split, img.shape, lbl, label_names[lbl])
+
     logging.info('--- TTA transforms ---')
-    tta = build_tta_transforms(_CFG['phase1_2'])
-    ds_test = ThermalDataset('test', manifest, augment=False, phase='1_2')
-    img_orig, _ = ds_test[0]
-    img_tta = tta(img_orig)
-    logging.info('  TTA output shape: %s (same as input: %s)', img_tta.shape, img_orig.shape)
+    for phase_name in ('1_2', '2_swin', '2_fastvit'):
+        cfg_key = PHASE_CONFIG_MAP[phase_name]
+        tta = build_tta_transforms(_CFG[cfg_key])
+        ds_test = ThermalDataset('test', manifest, augment=False, phase=phase_name)
+        img_orig, _ = ds_test[0]
+        img_tta = tta(img_orig)
+        logging.info(
+            '  [phase=%s] TTA output shape: %s (same as input: %s)',
+            phase_name, img_tta.shape, img_orig.shape,
+        )
