@@ -6,7 +6,7 @@
 
 **Type:** task
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Training loop contract (NON-NEGOTIABLE):**
 - Do NOT call `model.train()` anywhere in `src/train_phase2_swin.py`.
@@ -25,11 +25,11 @@
 - Save `out_checkpoint_best` whenever `val_wf1` improves across ANY stage (recording `'stage'` and `'epoch'` inside checkpoint metadata).
 - Save `out_checkpoint_last` every epoch.
 
-- [ ] `src/train_phase2_swin.py` implemented with `if __name__ == "__main__"` entrypoint, module docstring, and `logging` output (no `print()`, no emojis)
-- [ ] All model, input, optimizer, loss, DataLoader, and output settings loaded from `config.yaml['phase2_swin']` (zero hardcoding)
-- [ ] Pre-flight split count assertion verified (`train=232, val=50, test=52`)
-- [ ] Two-stage `AdamW` + `CosineAnnealingLR` + `OrdinalWeightedCELoss` + FP16 AMP + Stage B gradient clipping implemented WITHOUT calling `model.train()`
-- [ ] `restore_stage_modes` and `assert_stage_*_modes` tripwires enforced at the start of every epoch
-- [ ] All 4 checkpoints saved (`out_checkpoint_best_stage_a`, `out_checkpoint_best_stage_b`, `out_checkpoint_best`, `out_checkpoint_last`) with `epoch`, `stage`, `val_weighted_f1`, `model_state_dict`, `optimizer_state_dict`
-- [ ] TensorBoard `SummaryWriter` (`outputs/phase2_swin/tensorboard/`), CSV metrics log (with `low_severity_recall_pct` & `high_severity_recall_pct`), and dual-panel training curves PNG implemented
-- [ ] Smoke check (1-epoch dry run or syntax/import check) passes cleanly without errors
+- [x] `src/train_phase2_swin.py` implemented with `if __name__ == "__main__"` entrypoint, module docstring, and `logging` output (no `print()`, no emojis)
+- [x] All model, input, optimizer, loss, DataLoader, and output settings loaded from `config.yaml['phase2_swin']` (zero hardcoding)
+- [x] Pre-flight split count assertion verified (`train=232, val=50, test=52`)
+- [x] Two-stage `AdamW` + `CosineAnnealingLR` + `OrdinalWeightedCELoss` + FP16 AMP + Stage B gradient clipping implemented WITHOUT calling `model.train()`
+- [x] `restore_stage_modes` and `assert_stage_*_modes` tripwires enforced at the start of every epoch
+- [x] All 4 checkpoints saved (`out_checkpoint_best_stage_a`, `out_checkpoint_best_stage_b`, `out_checkpoint_best`, `out_checkpoint_last`) with `epoch`, `stage`, `val_weighted_f1`, `model_state_dict`, `optimizer_state_dict`
+- [x] TensorBoard `SummaryWriter` (`outputs/phase2_swin/tensorboard/`), CSV metrics log (with `low_severity_recall_pct` & `high_severity_recall_pct`), and dual-panel training curves PNG implemented
+- [x] Smoke check (1-epoch dry run or syntax/import check) passes cleanly without errors
