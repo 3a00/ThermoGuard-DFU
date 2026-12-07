@@ -1,6 +1,7 @@
 """Phase-aware Test-Set Evaluation Script.
 
-Supports Phase 1.0, Phase 1.1, and Phase 1.2 via --phase flag.
+Supports Phase 1.0, Phase 1.1, Phase 1.2, Phase 2 (ViT-Tiny), Phase 2 Swin-Tiny,
+and Phase 2 FastViT-SA12 via --phase (and --checkpoint for Swin/FastViT).
 
 Usage:
     cd <project_root> && source venv/bin/activate
@@ -29,6 +30,10 @@ Usage:
     # Phase 2 -- ViT-Tiny single best checkpoint
     python src/evaluate.py --phase phase2
 
+    # Phase 2 Swin-Tiny / FastViT-SA12 -- all checkpoints (overall, stage_a, stage_b)
+    python src/evaluate.py --phase phase2_swin --checkpoint all
+    python src/evaluate.py --phase phase2_fastvit --checkpoint stage_b
+
 Phase 1.2 outputs (all paths from config.yaml['phase1_2']):
   - Confusion matrix PNG (foot-level)
   - Classification report CSV (per-class precision/recall/F1)
@@ -37,11 +42,15 @@ Phase 1.2 outputs (all paths from config.yaml['phase1_2']):
 """
 
 import argparse
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 import json
 import logging
 import os
+import random
 import sys
 from itertools import cycle
+from typing import Any, Callable, Mapping, Sequence
 
 import matplotlib
 matplotlib.use('Agg')
@@ -56,7 +65,7 @@ from sklearn.metrics import (
     accuracy_score, classification_report, confusion_matrix, f1_score,
 )
 from torch.cuda.amp import autocast
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 # Project root = thermalDFU/ (one level up from src/)
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -71,6 +80,8 @@ from models.efficientnet import (
     build_efficientnet_b0_v2,
     build_efficientnet_b0_v3,
 )
+from models.fastvit import build_fastvit
+from models.swin_tiny import build_swin_tiny
 from models.vit_tiny import build_vit_tiny
 
 logging.basicConfig(
@@ -92,7 +103,12 @@ def project_path(relative: str) -> str:
 # Shared output helpers (all phases)
 # ---------------------------------------------------------------------------
 
-def save_confusion_matrix(cm: np.ndarray, out_path: str, label_names: list) -> None:
+def save_confusion_matrix(
+    cm: np.ndarray,
+    out_path: str,
+    label_names: list,
+    title: str | None = None,
+) -> None:
     """Save a normalized confusion matrix heatmap PNG to disk."""
     cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True).clip(min=1)
     fig, ax = plt.subplots(figsize=(max(6, len(label_names) * 1.5), max(5, len(label_names) * 1.3)))
@@ -105,7 +121,8 @@ def save_confusion_matrix(cm: np.ndarray, out_path: str, label_names: list) -> N
     is_3class = (len(label_names) == 3)
     ax.set_xlabel('Predicted Severity Class' if is_3class else 'Predicted Label')
     ax.set_ylabel('True Severity Class (Row sum = 1.0)' if is_3class else 'True Label (Row sum = 1.0)')
-    ax.set_title('ThermoGuard-DFU -- Test Confusion Matrix (Row-Normalized / Recall)')
+    plot_title = title if title is not None else 'ThermoGuard-DFU -- Test Confusion Matrix (Row-Normalized / Recall)'
+    ax.set_title(plot_title, fontsize=10 if title is not None else 12)
     for row_idx in range(len(label_names)):
         for col_idx in range(len(label_names)):
             ax.text(col_idx, row_idx, f'{cm_norm[row_idx, col_idx]:.2f}', ha='center', va='center',
@@ -535,16 +552,517 @@ def plot_training_curves_1_2(log_csv_path: str, out_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Phase 2 Swin-Tiny & FastViT-SA12 Helpers
 # ---------------------------------------------------------------------------
 
+
+EXPECTED_TEST_FEET = 52
+ANTI_MIRROR_BALANCED_MAX_PCT = 50.0
+PHASE1_1_UNDER_RATE_PCT = 87.5
+
+
+@dataclass(frozen=True)
+class _Phase2BenchmarkSpec:
+    """Uniform phase specification for Swin-Tiny and FastViT-SA12 evaluation."""
+
+    dataset_phase: str
+    display_name: str
+    builder: Callable[..., nn.Module]
+
+
+@dataclass(frozen=True)
+class _EvalRuntime:
+    """Execution context holding seed, device, and AMP toggle for evaluation."""
+
+    seed: int
+    device: torch.device
+    use_amp: bool
+
+
+@dataclass(frozen=True)
+class _BenchmarkTestContext:
+    """Bundled test dataset, loader, labels, and phase config for checkpoint runs."""
+
+    phase: str
+    phase_cfg: Mapping[str, Any]
+    spec: _Phase2BenchmarkSpec
+    runtime: _EvalRuntime
+    test_ds: ThermalDataset
+    test_loader: DataLoader[Any]
+    expected_labels_3: list[int]
+    all_labels_6: list[int]
+
+
+PHASE2_BENCHMARK_SPECS: dict[str, _Phase2BenchmarkSpec] = {
+    'phase2_swin': _Phase2BenchmarkSpec(
+        dataset_phase='2_swin',
+        display_name='Phase 2 Swin-Tiny',
+        builder=build_swin_tiny,
+    ),
+    'phase2_fastvit': _Phase2BenchmarkSpec(
+        dataset_phase='2_fastvit',
+        display_name='Phase 2 FastViT-SA12',
+        builder=build_fastvit,
+    ),
+}
+
+CHECKPOINT_CONFIG_KEYS: dict[str, str] = {
+    'overall': 'out_checkpoint_best',
+    'stage_a': 'out_checkpoint_best_stage_a',
+    'stage_b': 'out_checkpoint_best_stage_b',
+}
+
+
+def _get_phase2_benchmark_spec(phase: str) -> _Phase2BenchmarkSpec:
+    """Look up the benchmark specification for Swin-Tiny or FastViT-SA12."""
+    if phase not in PHASE2_BENCHMARK_SPECS:
+        valid = ', '.join(sorted(PHASE2_BENCHMARK_SPECS))
+        raise ValueError(f"Unsupported benchmark phase '{phase}'. Expected one of: {valid}")
+    return PHASE2_BENCHMARK_SPECS[phase]
+
+
+def resolve_checkpoint_scopes(checkpoint_arg: str) -> list[str]:
+    """Resolve CLI --checkpoint argument into an ordered list of scopes."""
+    if checkpoint_arg == 'all':
+        return ['overall', 'stage_a', 'stage_b']
+    if checkpoint_arg in CHECKPOINT_CONFIG_KEYS:
+        return [checkpoint_arg]
+    valid = ', '.join([*CHECKPOINT_CONFIG_KEYS.keys(), 'all'])
+    raise ValueError(f"Unsupported checkpoint scope '{checkpoint_arg}'. Expected one of: {valid}")
+
+
+def build_phase2_benchmark_model(phase: str, phase_cfg: Mapping[str, Any]) -> nn.Module:
+    """Instantiate Swin-Tiny or FastViT-SA12 purely from config.yaml parameters."""
+    spec = _get_phase2_benchmark_spec(phase)
+    return spec.builder(
+        model_name=str(phase_cfg['model']),
+        num_classes=int(phase_cfg['num_classes']),
+        pretrained=False,
+        dropout=float(phase_cfg['dropout']),
+        pad_width=(int(phase_cfg['pad_left']), int(phase_cfg['pad_right'])),
+        pad_height=(int(phase_cfg['pad_top']), int(phase_cfg['pad_bottom'])),
+    )
+
+
+def _autocast_context(device: torch.device, use_amp: bool) -> AbstractContextManager[Any]:
+    """Return CUDA FP16 autocast context when enabled on CUDA, else nullcontext."""
+    if use_amp and device.type == 'cuda':
+        return torch.amp.autocast('cuda')
+    return nullcontext()
+
+
 @torch.no_grad()
-def main() -> None:
-    """Run test-set evaluation using the best checkpoint for the specified phase."""
+def evaluate_tta_views(
+    model: nn.Module,
+    dataset: Dataset[Any],
+    phase_cfg: Mapping[str, Any],
+    seed: int,
+    device: torch.device,
+    use_amp: bool,
+) -> tuple[list[int], list[int], list[int]]:
+    """Run seeded TTA once per image for both averaged and per-view confusion matrices.
+
+    Generates `tta_n_augments` views per sample (view 0 is always the un-augmented
+    original image followed by `tta_n_augments - 1` transforms from
+    `build_tta_transforms(phase_cfg)`). Both returned prediction lists derive from
+    the exact same forward pass over the identical seeded views.
+    """
+    n_augments = int(phase_cfg['tta_n_augments'])
+    if n_augments < 1:
+        raise ValueError(f'tta_n_augments must be >= 1, got {n_augments}')
+
+    model.eval()
+    tta_transforms = build_tta_transforms(dict(phase_cfg))
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if device.type == 'cuda' and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    tta_avg_preds: list[int] = []
+    tta_per_view_labels: list[int] = []
+    tta_per_view_preds: list[int] = []
+
+    sample_count = len(dataset)  # type: ignore[arg-type]
+    if sample_count == 0:
+        raise ValueError('TTA dataset contains 0 samples.')
+
+    for idx in range(sample_count):
+        image, label = dataset[idx]
+        views = [image] + [tta_transforms(image) for _ in range(n_augments - 1)]
+        views_batch = torch.stack(views, dim=0).to(device, non_blocking=True)
+
+        with _autocast_context(device, use_amp):
+            logits = model(views_batch)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError(f'Non-finite logits encountered during TTA inference on sample {idx}.')
+
+        probs = torch.softmax(logits.float(), dim=1)
+        avg_pred = int(probs.mean(dim=0).argmax().item())
+        view_preds = [int(pred_idx) for pred_idx in probs.argmax(dim=1).cpu().tolist()]
+
+        tta_avg_preds.append(avg_pred)
+        tta_per_view_labels.extend([int(label)] * n_augments)
+        tta_per_view_preds.extend(view_preds)
+
+    return tta_avg_preds, tta_per_view_labels, tta_per_view_preds
+
+
+def _format_stage_provenance(
+    ckpt: Mapping[str, Any],
+    phase_cfg: Mapping[str, Any],
+) -> tuple[int, str]:
+    """Extract checkpoint epoch and format human-readable Stage A/B provenance."""
+    ckpt_epoch = int(ckpt.get('epoch', -1))
+    stage_a_cutoff = int(phase_cfg['stage_a_epochs'])
+    stage_b_total = int(phase_cfg['stage_b_epochs'])
+    ckpt_stage = ckpt.get('stage')
+    is_stage_a = (ckpt_stage == 'A') or (ckpt_stage is None and ckpt_epoch <= stage_a_cutoff)
+    if is_stage_a:
+        return ckpt_epoch, f'Stage A (Linear Probe / Backbone Frozen, Epoch {ckpt_epoch}/{stage_a_cutoff})'
+    return ckpt_epoch, f'Stage B (Selective Fine-Tuning, Epoch {ckpt_epoch - stage_a_cutoff}/{stage_b_total})'
+
+
+@torch.no_grad()
+def _run_single_pass_inference(
+    model: nn.Module,
+    loader: DataLoader[Any],
+    runtime: _EvalRuntime,
+) -> tuple[list[int], list[int]]:
+    """Run deterministic un-augmented single-pass inference across a DataLoader."""
+    model.eval()
+    all_labels: list[int] = []
+    all_preds: list[int] = []
+    for images, labels in loader:
+        images = images.to(runtime.device, non_blocking=True)
+        with _autocast_context(runtime.device, runtime.use_amp):
+            logits = model(images)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError('Non-finite logits encountered during single-pass test inference.')
+        preds = logits.argmax(dim=1)
+        all_preds.extend(int(pred_idx) for pred_idx in preds.cpu().tolist())
+        all_labels.extend(int(lbl) for lbl in labels.tolist())
+    return all_labels, all_preds
+
+
+def _save_anti_mirror_summary(
+    phase: str,
+    ckpt_epoch: int,
+    stage_provenance: str,
+    all_labels: list[int],
+    all_preds: list[int],
+    subj_df: pd.DataFrame,
+    out_path: str,
+    checkpoint_scope: str | None = None,
+) -> dict[str, Any]:
+    """Compute and save clinical anti-mirror safety metrics JSON (without TTA)."""
+    acc = accuracy_score(all_labels, all_preds)
+    wf1 = f1_score(all_labels, all_preds, average='weighted', zero_division=0)
+    mf1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
+
+    logging.info('--- Anti-mirror safety check ---')
+    under_count = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if true_cls > pred_cls)
+    over_count = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if pred_cls > true_cls)
+    error_count = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if true_cls != pred_cls)
+    under_rate = (100.0 * under_count / error_count) if error_count > 0 else 0.0
+
+    rep = classification_report(
+        all_labels,
+        all_preds,
+        labels=list(range(len(CLASS_NAMES_3))),
+        target_names=CLASS_NAMES_3,
+        output_dict=True,
+        zero_division=0,
+    )
+    healthy_rec = rep['Healthy']['recall'] * 100.0
+    low_rec = rep['Low_Severity']['recall'] * 100.0
+    high_rec = rep['High_Severity']['recall'] * 100.0
+
+    anti_mirror_balanced = bool(under_rate <= ANTI_MIRROR_BALANCED_MAX_PCT)
+    beats_phase1_1 = bool(under_rate < PHASE1_1_UNDER_RATE_PCT) if error_count > 0 else True
+    logging.info(
+        'Anti-mirror [%s]: errors=%d (under=%d, over=%d) | under-rate=%.1f%% | '
+        'balanced_gate (<=%.1f%%)=%s | beats_phase1_1 (<%.1f%%)=%s',
+        checkpoint_scope or phase,
+        error_count,
+        under_count,
+        over_count,
+        under_rate,
+        ANTI_MIRROR_BALANCED_MAX_PCT,
+        anti_mirror_balanced,
+        PHASE1_1_UNDER_RATE_PCT,
+        beats_phase1_1,
+    )
+
+    n_subj = len(subj_df)
+    pair_correct = int(subj_df['subject_correct_single'].sum())
+    pair_wrong = int((~subj_df['subject_correct_single'] & ~subj_df['split_case']).sum())
+    split_count = int(subj_df['split_case'].sum())
+
+    summary_data: dict[str, Any] = {'phase': phase}
+    if checkpoint_scope is not None:
+        summary_data['checkpoint_scope'] = checkpoint_scope
+    summary_data.update({
+        'checkpoint_epoch': ckpt_epoch,
+        'stage_provenance': stage_provenance,
+        'total_test_feet': len(all_labels),
+        'total_test_subjects': n_subj,
+        'test_accuracy': round(float(acc), 6),
+        'test_weighted_f1': round(float(wf1), 6),
+        'test_macro_f1': round(float(mf1), 6),
+        'high_severity_recall_pct': round(float(high_rec), 2),
+        'low_severity_recall_pct': round(float(low_rec), 2),
+        'healthy_recall_pct': round(float(healthy_rec), 2),
+        'total_errors': int(error_count),
+        'under_estimation_errors': int(under_count),
+        'over_estimation_errors': int(over_count),
+        'under_estimation_rate_pct': round(float(under_rate), 2),
+    })
+    if checkpoint_scope is None:
+        summary_data['anti_mirror_check_passed'] = anti_mirror_balanced
+    summary_data.update({
+        'anti_mirror_balanced_gate': anti_mirror_balanced,
+        'beats_phase1_1_baseline_gate': beats_phase1_1,
+        'subject_level': {
+            'both_feet_correct': pair_correct,
+            'both_feet_wrong': pair_wrong,
+            'split_discordant': split_count,
+            'subject_accuracy_pct': round(100.0 * pair_correct / n_subj, 2) if n_subj > 0 else 0.0,
+        },
+    })
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, 'w') as json_file:
+        json.dump(summary_data, json_file, indent=2)
+    logging.info('Anti-mirror summary JSON saved (%s): %s', checkpoint_scope or phase, out_path)
+    return summary_data
+
+
+def _evaluate_single_pass_reports(
+    model: nn.Module,
+    ctx: _BenchmarkTestContext,
+    scope: str,
+    ckpt: Mapping[str, Any],
+    eval_out: Mapping[str, Any],
+) -> tuple[list[int], dict[str, Any]]:
+    """Run single-pass evaluation, enforce alignment, and save CSV, JSON, and standard CM."""
+    ckpt_epoch, stage_provenance = _format_stage_provenance(ckpt, ctx.phase_cfg)
+    logging.info(
+        'Evaluating [%s] checkpoint: Epoch=%d -> %s, Val Weighted-F1=%.4f',
+        scope,
+        ckpt_epoch,
+        stage_provenance,
+        ckpt.get('val_weighted_f1', ckpt.get('best_val_f1', float('nan'))),
+    )
+
+    all_labels, all_preds = _run_single_pass_inference(model, ctx.test_loader, ctx.runtime)
+    assert len(all_preds) == len(ctx.test_ds.df) == EXPECTED_TEST_FEET, (
+        f'Sample count mismatch: {len(all_preds)} predictions vs {len(ctx.test_ds.df)} manifest rows.'
+    )
+    assert all_labels == ctx.expected_labels_3, (
+        'CRITICAL INVARIANT VIOLATION: DataLoader labels do not match test_ds.df sequence! '
+        'Risk of silent subject_id-to-prediction misalignment.'
+    )
+
+    label_names = CLASS_NAMES_3
+    label_indices = list(range(len(label_names)))
+    logging.info(
+        '\nClassification Report (%s [%s] single-pass):\n%s',
+        ctx.phase,
+        scope,
+        classification_report(
+            all_labels,
+            all_preds,
+            labels=label_indices,
+            target_names=label_names,
+            zero_division=0,
+        ),
+    )
+
+    save_classification_report_csv(
+        all_labels,
+        all_preds,
+        label_names,
+        project_path(str(eval_out['test_report'])),
+    )
+    save_test_predictions_csv_1_1(
+        ctx.test_ds.df,
+        all_labels,
+        all_preds,
+        ctx.all_labels_6,
+        project_path(str(eval_out['test_preds'])),
+    )
+
+    subj_df = compute_subject_level_metrics(ctx.test_ds.df, all_preds, 'single')
+    log_subject_level_summary(subj_df, 'single')
+    subject_report_path = project_path(str(eval_out['subject_report']))
+    os.makedirs(os.path.dirname(subject_report_path), exist_ok=True)
+    subj_df.to_csv(subject_report_path, index=False)
+    logging.info('Subject-level report CSV saved (%s): %s', scope, subject_report_path)
+
+    summary_data = _save_anti_mirror_summary(
+        phase=ctx.phase,
+        ckpt_epoch=ckpt_epoch,
+        stage_provenance=stage_provenance,
+        all_labels=all_labels,
+        all_preds=all_preds,
+        subj_df=subj_df,
+        out_path=project_path(str(eval_out['anti_mirror_json'])),
+        checkpoint_scope=scope,
+    )
+
+    cm_std = confusion_matrix(all_labels, all_preds, labels=label_indices)
+    save_confusion_matrix(
+        cm_std,
+        project_path(str(eval_out['cm_plot'])),
+        label_names,
+        title=f'{ctx.spec.display_name} [{scope}] -- Standard Test CM (n={len(all_labels)} feet)',
+    )
+    return all_labels, summary_data
+
+
+def _evaluate_and_plot_tta(
+    model: nn.Module,
+    ctx: _BenchmarkTestContext,
+    scope: str,
+    all_labels: list[int],
+    eval_out: Mapping[str, Any],
+) -> None:
+    """Run seeded TTA once and render prob-averaged and pooled per-view CM PNGs."""
+    label_names = CLASS_NAMES_3
+    label_indices = list(range(len(label_names)))
+    n_feet = len(all_labels)
+    n_augments = int(ctx.phase_cfg['tta_n_augments'])
+
+    tta_avg_preds, tta_view_labels, tta_view_preds = evaluate_tta_views(
+        model=model,
+        dataset=ctx.test_ds,
+        phase_cfg=ctx.phase_cfg,
+        seed=ctx.runtime.seed,
+        device=ctx.runtime.device,
+        use_amp=ctx.runtime.use_amp,
+    )
+    assert len(tta_avg_preds) == n_feet == EXPECTED_TEST_FEET, (
+        f'TTA prob-avg count mismatch: expected {EXPECTED_TEST_FEET}, got {len(tta_avg_preds)}'
+    )
+    assert len(tta_view_preds) == len(tta_view_labels) == n_feet * n_augments, (
+        f'TTA per-view count mismatch: expected {n_feet * n_augments}, got {len(tta_view_preds)}'
+    )
+
+    cm_tta_avg = confusion_matrix(all_labels, tta_avg_preds, labels=label_indices)
+    save_confusion_matrix(
+        cm_tta_avg,
+        project_path(str(eval_out['cm_tta_avg_plot'])),
+        label_names,
+        title=(
+            f'{ctx.spec.display_name} [{scope}] -- Prob-Averaged TTA CM '
+            f'(n={n_feet} feet, {n_augments}x views)'
+        ),
+    )
+
+    n_views = len(tta_view_preds)
+    cm_tta_views = confusion_matrix(tta_view_labels, tta_view_preds, labels=label_indices)
+    save_confusion_matrix(
+        cm_tta_views,
+        project_path(str(eval_out['cm_tta_per_view_plot'])),
+        label_names,
+        title=(
+            f'{ctx.spec.display_name} [{scope}] -- Pooled Per-View TTA CM '
+            f'(n={n_views} views: {n_feet} feet x {n_augments} TTA)'
+        ),
+    )
+
+
+def run_phase2_benchmark_evaluation(
+    cfg_all: Mapping[str, Any],
+    phase: str,
+    checkpoint_arg: str,
+    device: torch.device | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Run Phase 2 Swin-Tiny or FastViT-SA12 evaluation across selected checkpoints."""
+    spec = _get_phase2_benchmark_spec(phase)
+    eval_device = device if device is not None else DEVICE
+    phase_cfg = cfg_all[phase]
+    scopes = resolve_checkpoint_scopes(checkpoint_arg)
+    runtime = _EvalRuntime(
+        seed=int(cfg_all['seed']),
+        device=eval_device,
+        use_amp=bool(phase_cfg.get('use_amp', False)) and (eval_device.type == 'cuda'),
+    )
+
+    logging.info(
+        'Phase: %s | Checkpoints: %s | Device: %s | AMP: %s',
+        phase,
+        scopes,
+        runtime.device,
+        runtime.use_amp,
+    )
+    logging.info('=' * 60)
+
+    ckpt_paths: dict[str, str] = {}
+    for scope in scopes:
+        ckpt_path = project_path(str(phase_cfg[CHECKPOINT_CONFIG_KEYS[scope]]))
+        if not os.path.exists(ckpt_path):
+            raise FileNotFoundError(
+                f'Checkpoint not found ({scope}): {ckpt_path}\n'
+                'Run the corresponding train script first.'
+            )
+        ckpt_paths[scope] = ckpt_path
+
+    manifest_path = project_path(str(cfg_all['phase0_outputs']['preprocessing_manifest']))
+    test_ds = ThermalDataset('test', manifest_path, augment=False, phase=spec.dataset_phase)
+    test_loader: DataLoader[Any] = DataLoader(
+        test_ds,
+        batch_size=int(phase_cfg['batch_size']),
+        shuffle=False,
+        num_workers=int(phase_cfg['num_workers']),
+        pin_memory=bool(phase_cfg['pin_memory']),
+        drop_last=False,
+    )
+
+    ctx = _BenchmarkTestContext(
+        phase=phase,
+        phase_cfg=phase_cfg,
+        spec=spec,
+        runtime=runtime,
+        test_ds=test_ds,
+        test_loader=test_loader,
+        expected_labels_3=[SEVERITY_MAP[cls_name] for cls_name in test_ds.df['model_class']],
+        all_labels_6=[CLASS_NAMES.index(cls_name) for cls_name in test_ds.df['model_class']],
+    )
+    model = build_phase2_benchmark_model(phase, phase_cfg).to(runtime.device)
+
+    results: dict[str, dict[str, Any]] = {}
+    for scope in scopes:
+        ckpt = torch.load(ckpt_paths[scope], map_location=runtime.device, weights_only=False)
+        model.load_state_dict(ckpt['model_state_dict'])
+        model.eval()
+
+        eval_out = phase_cfg['eval_outputs'][scope]
+        all_labels, summary_data = _evaluate_single_pass_reports(model, ctx, scope, ckpt, eval_out)
+        _evaluate_and_plot_tta(model, ctx, scope, all_labels, eval_out)
+        results[scope] = summary_data
+
+    logging.info('%s evaluation complete (%s).', spec.display_name, ', '.join(scopes))
+    return results
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for phase-aware test-set evaluation."""
     parser = argparse.ArgumentParser(description='ThermoGuard-DFU Phase-Aware Evaluation')
     parser.add_argument(
         '--phase', type=str, default='phase1_0',
-        help="Config key to use (e.g. 'phase1_0', 'phase1_1', 'phase1_2', 'phase2'). Default: phase1_0",
+        help=(
+            "Config key to use (e.g. 'phase1_0', 'phase1_1', 'phase1_2', "
+            "'phase2', 'phase2_swin', 'phase2_fastvit'). Default: phase1_0"
+        ),
+    )
+    parser.add_argument(
+        '--checkpoint',
+        type=str,
+        choices=['overall', 'stage_a', 'stage_b', 'all'],
+        default='all',
+        help='Phase 2 Swin/FastViT checkpoint scope to evaluate (default: all).',
     )
     parser.add_argument(
         '--use-tta', action='store_true',
@@ -558,7 +1076,17 @@ def main() -> None:
         '--use-weight-avg', action='store_true',
         help='Phase 1.2: weight-average plateau checkpoints + BN recalibration (secondary).',
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def main() -> None:
+    """Run test-set evaluation using the best checkpoint for the specified phase."""
+    args = parse_args()
 
     with open(project_path('config.yaml')) as f:
         cfg = yaml.safe_load(f)
@@ -568,6 +1096,10 @@ def main() -> None:
             f"Phase key '{args.phase}' not found in config.yaml. "
             f"Available keys: {list(cfg.keys())}"
         )
+
+    if args.phase in PHASE2_BENCHMARK_SPECS:
+        run_phase2_benchmark_evaluation(cfg, args.phase, args.checkpoint, device=DEVICE)
+        return
 
     phase_cfg  = cfg[args.phase]
     phase0_out = cfg['phase0_outputs']
@@ -593,12 +1125,7 @@ def main() -> None:
     ckpt = torch.load(checkpoint_path, map_location=DEVICE, weights_only=False)
 
     # Checkpoint provenance inspection
-    ckpt_epoch = ckpt.get('epoch', -1)
-    stage_a_cutoff = phase_cfg.get('stage_a_epochs', 8)
-    if ckpt_epoch <= stage_a_cutoff:
-        stage_provenance = f"Stage A (Linear Probe / Backbone Frozen, Epoch {ckpt_epoch}/{stage_a_cutoff})"
-    else:
-        stage_provenance = f"Stage B (Selective Fine-Tuning, Epoch {ckpt_epoch - stage_a_cutoff}/{phase_cfg.get('stage_b_epochs', 45)})"
+    ckpt_epoch, stage_provenance = _format_stage_provenance(ckpt, phase_cfg)
     logging.info('Checkpoint loaded: Epoch=%d -> %s, Val Weighted-F1=%.4f',
                  ckpt_epoch, stage_provenance,
                  ckpt.get('val_weighted_f1', ckpt.get('best_val_f1', float('nan'))))
@@ -714,63 +1241,20 @@ def main() -> None:
         subj_df.to_csv(subject_report_path, index=False)
         logging.info('Subject-level report CSV saved: %s', subject_report_path)
 
-        # Anti-mirror clinical safety check & calculation
-        logging.info('--- Anti-mirror safety check ---')
-        under_count = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if true_cls > pred_cls)
-        over_count  = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if pred_cls > true_cls)
-        error_count = sum(1 for true_cls, pred_cls in zip(all_labels, all_preds) if true_cls != pred_cls)
-        logging.info('Errors: total=%d | under-estimation=%d | over-estimation=%d', error_count, under_count, over_count)
-        under_rate = (100.0 * under_count / error_count) if error_count > 0 else 0.0
-        logging.info('Under-estimation rate: %.1f%%', under_rate)
-
-        # Per-class recalls
-        rep = classification_report(all_labels, all_preds, target_names=label_names, output_dict=True, zero_division=0)
-        healthy_rec = rep['Healthy']['recall'] * 100.0
-        low_rec     = rep['Low_Severity']['recall'] * 100.0
-        high_rec    = rep['High_Severity']['recall'] * 100.0
-
-        # Anti-mirror clinical safety criteria (Round 2 review refinement):
-        # 1. anti_mirror_balanced_gate: under-estimation rate <= 50.0% (no systematic bias toward under-diagnosis)
-        # 2. beats_phase1_1_baseline_gate: under-estimation rate < 87.5% (better than Phase 1.1's unweighted baseline)
-        anti_mirror_balanced = bool(under_rate <= 50.0)
-        beats_phase1_1 = bool(under_rate < 87.5) if error_count > 0 else True
-        logging.info(
-            'Anti-mirror check: under-rate=%.1f%% | balanced_gate (<=50%%)=%s | beats_phase1_1 (<87.5%%)=%s',
-            under_rate, anti_mirror_balanced, beats_phase1_1,
+        # Anti-mirror clinical safety check & persistent JSON summary
+        anti_mirror_json_path = project_path(
+            phase_cfg.get('out_anti_mirror_json', 'outputs/phase2_vit/metrics/phase2_anti_mirror_summary.json')
         )
-
-        # Persist comprehensive evaluation summary to JSON
-        summary_data = {
-            'phase': args.phase,
-            'checkpoint_epoch': ckpt_epoch,
-            'stage_provenance': stage_provenance,
-            'total_test_feet': len(all_labels),
-            'total_test_subjects': len(subj_df),
-            'test_accuracy': round(float(acc), 6),
-            'test_weighted_f1': round(float(wf1), 6),
-            'test_macro_f1': round(float(mf1), 6),
-            'high_severity_recall_pct': round(float(high_rec), 2),
-            'low_severity_recall_pct': round(float(low_rec), 2),
-            'healthy_recall_pct': round(float(healthy_rec), 2),
-            'total_errors': int(error_count),
-            'under_estimation_errors': int(under_count),
-            'over_estimation_errors': int(over_count),
-            'under_estimation_rate_pct': round(float(under_rate), 2),
-            'anti_mirror_check_passed': anti_mirror_balanced,
-            'anti_mirror_balanced_gate': anti_mirror_balanced,
-            'beats_phase1_1_baseline_gate': beats_phase1_1,
-            'subject_level': {
-                'both_feet_correct': int(subj_df['subject_correct_single'].sum()),
-                'both_feet_wrong': int((~subj_df['subject_correct_single'] & ~subj_df['split_case']).sum()),
-                'split_discordant': int(subj_df['split_case'].sum()),
-                'subject_accuracy_pct': round(100.0 * subj_df['subject_correct_single'].sum() / len(subj_df), 2),
-            }
-        }
-        anti_mirror_json_path = project_path(phase_cfg.get('out_anti_mirror_json', 'outputs/phase2_vit/metrics/phase2_anti_mirror_summary.json'))
-        os.makedirs(os.path.dirname(anti_mirror_json_path), exist_ok=True)
-        with open(anti_mirror_json_path, 'w') as f_json:
-            json.dump(summary_data, f_json, indent=2)
-        logging.info('Persistent anti-mirror summary JSON saved: %s', anti_mirror_json_path)
+        _save_anti_mirror_summary(
+            phase=args.phase,
+            ckpt_epoch=ckpt_epoch,
+            stage_provenance=stage_provenance,
+            all_labels=all_labels,
+            all_preds=all_preds,
+            subj_df=subj_df,
+            out_path=anti_mirror_json_path,
+            checkpoint_scope=None,
+        )
 
         # Paired McNemar's significance test against Phase 1.2 CNN baseline (key-based alignment)
         phase1_2_preds_csv = project_path(cfg['phase1_2']['out_test_preds'])

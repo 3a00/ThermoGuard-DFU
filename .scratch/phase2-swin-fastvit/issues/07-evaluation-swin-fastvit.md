@@ -6,7 +6,7 @@
 
 **Type:** task
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Evaluation contract (CRITICAL INVARIANTS):**
 - **Backwards compatibility:** Existing `--phase phase1_0`, `phase1_1`, `phase1_2`, and `phase2` behavior and CLI flags remain completely unchanged.
@@ -28,9 +28,9 @@
   3. **Pooled Per-View TTA CM (`cm_tta_per_view_plot`):** Using the **exact same 8 views** per foot (seeded deterministically with `cfg['seed']`), take the argmax prediction of every individual view → `52 × 8 = 416` `(true_label, pred_label)` pairs → row-normalized CM PNG showing per-augmentation stability (title clearly notes `n=416 views: 52 feet x 8 TTA`).
 - **Strict TTA Isolation Invariant:** TTA predictions are used **exclusively** to plot the two extra confusion matrix PNGs (#2 and #3). None of the reported scalar scores (test accuracy, weighted F1, macro F1, classification report CSV, predictions CSV, subject-level CSV, anti-mirror JSON) may be modified or replaced by TTA outputs.
 
-- [ ] `src/evaluate.py` imports `build_swin_tiny` and `build_fastvit` and dispatches `--phase phase2_swin` and `--phase phase2_fastvit` with config-driven parameters
-- [ ] `--checkpoint {overall,stage_a,stage_b,all}` CLI flag added (default `all` for `phase2_swin` and `phase2_fastvit`)
-- [ ] Helper implemented to run seeded TTA once per image and return both probability-averaged predictions (`len == 52`) and pooled per-view predictions (`len == 52 * tta_n_augments == 416`)
-- [ ] Three distinct confusion matrix PNGs saved per evaluated checkpoint (`standard`, `tta_avg` [n=52], `tta_per_view` [n=416]) with distinct descriptive titles and zero impact on scalar scores
-- [ ] Standard classification report CSV, predictions CSV, subject-level CSV, and anti-mirror JSON saved for each evaluated checkpoint; McNemar's test omitted
-- [ ] Existing `--phase phase1_0`, `phase1_1`, `phase1_2`, and `phase2` evaluation paths verified completely unaffected
+- [x] `src/evaluate.py` imports `build_swin_tiny` and `build_fastvit` and dispatches `--phase phase2_swin` and `--phase phase2_fastvit` with config-driven parameters
+- [x] `--checkpoint {overall,stage_a,stage_b,all}` CLI flag added (default `all` for `phase2_swin` and `phase2_fastvit`)
+- [x] Helper implemented to run seeded TTA once per image and return both probability-averaged predictions (`len == 52`) and pooled per-view predictions (`len == 52 * tta_n_augments == 416`)
+- [x] Three distinct confusion matrix PNGs saved per evaluated checkpoint (`standard`, `tta_avg` [n=52], `tta_per_view` [n=416]) with distinct descriptive titles and zero impact on scalar scores
+- [x] Standard classification report CSV, predictions CSV, subject-level CSV, and anti-mirror JSON saved for each evaluated checkpoint; McNemar's test omitted
+- [x] Existing `--phase phase1_0`, `phase1_1`, `phase1_2`, and `phase2` evaluation paths verified completely unaffected
