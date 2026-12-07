@@ -470,11 +470,12 @@ phase2_swin:
   scheduler:            "cosine"
   eta_min:              1.0e-6
 
-  # DataLoader (GTX 1650 defaults — AGENTS.md)
+  # DataLoader & precision (GTX 1650 defaults — AGENTS.md)
   batch_size:  16
   num_workers: 2
   pin_memory:  true
   drop_last:   false
+  use_amp:     true
 
   # On-the-fly augmentation (train split only; identical to Phase 1.1/1.2/2; NO flips)
   augment_rotation_deg:      10
@@ -568,11 +569,13 @@ phase2_fastvit:
   scheduler:            "cosine"
   eta_min:              1.0e-6
 
-  # DataLoader (GTX 1650 defaults; drop_last=true prevents BatchNorm2d batch-size-1 crashes)
+  # DataLoader & precision (GTX 1650 defaults; drop_last=true prevents BatchNorm2d batch-size-1 crashes;
+  # use_amp=false avoids GTX 1650 TU117 cuDNN 9.1.0 FP16 NaN in Conv2d(512, 128, 1x1))
   batch_size:  16
   num_workers: 2
   pin_memory:  true
   drop_last:   true
+  use_amp:     false
 
   # On-the-fly augmentation (train split only; identical to Phase 1.1/1.2/2; NO flips)
   augment_rotation_deg:      10

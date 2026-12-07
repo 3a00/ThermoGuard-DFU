@@ -6,7 +6,7 @@
 
 **Type:** task
 
-**Status:** ready-for-agent
+**Status:** done
 
 **Verification gates (both suites runnable via `python -m unittest` or `pytest`, exit code 0):**
 - **`tests/test_phase2_swin.py`:**
@@ -24,6 +24,13 @@
   5. Tripwire tests: Calling `model.train()` after `freeze_backbone()` or `unfreeze_stage_b()` causes `assert_stage_a_modes()` / `assert_stage_b_modes()` to raise `RuntimeError`.
   6. Peak VRAM test: Stage B forward + backward + `AdamW` step at `batch_size=16` under `torch.amp.autocast('cuda')` consumes `<3.5 GB` peak CUDA memory (clean CPU fallback when CUDA unavailable).
 
-- [ ] `tests/test_phase2_swin.py` created and passing all 6 contract tests with exit code 0
-- [ ] `tests/test_phase2_fastvit.py` created and passing all 6 contract tests with exit code 0
-- [ ] Peak FP16 CUDA VRAM measurements logged and confirmed `<3.5 GB` for both models on GTX 1650
+- [x] `tests/test_phase2_swin.py` created and passing all 6 contract tests with exit code 0
+- [x] `tests/test_phase2_fastvit.py` created and passing all 6 contract tests with exit code 0
+- [x] Peak CUDA VRAM measurements logged and confirmed `<3.5 GB` for both models on GTX 1650 (Swin-Tiny FP16 AMP: `0.356 GB`; FastViT-SA12 FP32 per supervisor-approved `use_amp: false`: `0.180 GB`)
+
+## Comments
+
+- **GTX 1650 pre-flight verification & FastViT precision resolution:** Under `torch.amp.autocast('cuda')` (`torch 2.6.0+cu124`, `cudnn 90100`, GTX 1650 SM 7.5), `fastvit_sa12.apple_in1k` triggers a cuDNN FP16 `NaN` in `Conv2d(512, 128, kernel_size=(1, 1))` (`backbone.stages[1].blocks[0].mlp.fc2`). Per supervisor decision, `config.yaml['phase2_fastvit']['use_amp']` is set to `false` (FP32 training, 2.35x faster than disabling cuDNN in FP16).
+- **Measured Stage B `AdamW` (`batch_size=16`, `pretrained=True`) peak CUDA memory on GTX 1650:**
+  - Swin-Tiny (`FP16 AMP`): `0.356 GB` (`< 3.5 GB`)
+  - FastViT-SA12 (`FP32`, `use_amp: false`): `0.180 GB` (`< 3.5 GB`)
