@@ -1,4 +1,4 @@
-"""Phase 2 Swin-Tiny Training Script — Hierarchical Shifted-Window Transformer.
+"""Phase 2 / 2.1 Swin-Tiny Training Script — Hierarchical Shifted-Window Transformer.
 
 Trains SwinTinyThermal (swin_tiny_patch4_window7_224.ms_in1k) on plantar
 thermogram Severity Grade classification (Healthy, Low_Severity, High_Severity)
@@ -6,11 +6,12 @@ using a config-driven two-stage transfer learning schedule on the locked 1-fold
 split (train=232, val=50, test=52).
 
 Key architectural and training loop contracts:
-  - Input: [B, 3, 224, 112] from ThermalDataset (phase='2_swin'), symmetrically
-    padded internally inside SwinTinyThermal to [B, 3, 224, 224].
+  - Input: [B, 3, 224, 112] from ThermalDataset (phase='2_swin' / '2_1_swin'),
+    symmetrically padded internally inside SwinTinyThermal to [B, 3, 224, 224].
   - Stage A (head warm-up): backbone frozen in eval() mode; head trainable.
   - Stage B (selective fine-tuning): patch_embed and layers[0..2] frozen in eval();
-    top stage(s) (layers[3]), backbone.norm, and head trainable in train().
+    top stage/blocks (layers[3] or layers[3].blocks[-N:]), backbone.norm, and
+    head trainable in train(), optionally with differential backbone/head LRs.
   - DO NOT call model.train() anywhere in this script. Use restore_stage_modes()
     and assert_stage_a_modes() / assert_stage_b_modes() at the start of each epoch.
   - Loss: OrdinalWeightedCELoss on train with dynamically computed 3-class
@@ -19,9 +20,11 @@ Key architectural and training loop contracts:
 
 Usage:
     source venv/bin/activate
-    python src/train_phase2_swin.py
+    python src/train_phase2_swin.py --phase phase2_swin
+    python src/train_phase2_swin.py --phase phase2_1_swin
 """
 
+import argparse
 from contextlib import AbstractContextManager, nullcontext
 import csv
 from dataclasses import dataclass
@@ -29,7 +32,7 @@ import logging
 import os
 import random
 import sys
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import matplotlib
 matplotlib.use('Agg')
@@ -72,6 +75,23 @@ logging.basicConfig(
 )
 
 DEFAULT_SPLIT_COUNTS: dict[str, int] = {'train': 232, 'val': 50, 'test': 52}
+TRAIN_PHASE_TO_DATASET_PHASE: dict[str, str] = {
+    'phase2_swin': '2_swin',
+    'phase2_1_swin': '2_1_swin',
+}
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments selecting which Swin phase config block to train."""
+    parser = argparse.ArgumentParser(description='Phase 2 / 2.1 Swin-Tiny Training')
+    parser.add_argument(
+        '--phase',
+        type=str,
+        choices=tuple(TRAIN_PHASE_TO_DATASET_PHASE.keys()),
+        default='phase2_swin',
+        help="Config phase section to train ('phase2_swin' or 'phase2_1_swin'). Default: phase2_swin",
+    )
+    return parser.parse_args(argv)
 
 
 def project_path(relative: str) -> str:
@@ -175,23 +195,74 @@ OPTIMIZER_REGISTRY: dict[str, Any] = {
 }
 
 
+def _validate_diff_lr_pair(
+    lr_backbone: float | None,
+    lr_head: float | None,
+    context: str,
+) -> tuple[float, float] | None:
+    """Validate that differential backbone and head learning rates are paired."""
+    if (lr_backbone is None) != (lr_head is None):
+        raise ValueError(f'{context}: both backbone and head learning rates must be set together.')
+    if lr_backbone is not None and lr_head is not None:
+        return lr_backbone, lr_head
+    return None
+
+
+def _build_diff_lr_param_groups(
+    model: nn.Module,
+    lr_backbone: float,
+    lr_head: float,
+    weight_decay: float,
+) -> list[dict[str, Any]]:
+    """Construct Stage B parameter groups for trainable backbone and head modules."""
+    backbone = getattr(model, 'backbone', None)
+    head = getattr(model, 'head', None)
+    if not isinstance(backbone, nn.Module) or not isinstance(head, nn.Module):
+        raise ValueError('Differential LR requires model.backbone and model.head submodules.')
+    backbone_params = [param for param in backbone.parameters() if param.requires_grad]
+    head_params = [param for param in head.parameters() if param.requires_grad]
+    if not backbone_params or not head_params:
+        raise ValueError(
+            'Differential LR requires trainable parameters in both model.backbone and model.head.'
+        )
+    covered_ids = {id(param) for param in backbone_params} | {id(param) for param in head_params}
+    uncovered = [
+        param for param in model.parameters() if param.requires_grad and id(param) not in covered_ids
+    ]
+    if uncovered:
+        raise ValueError(
+            'Differential LR cannot cover trainable parameters outside model.backbone and model.head.'
+        )
+    return [
+        {'params': backbone_params, 'lr': lr_backbone, 'weight_decay': weight_decay},
+        {'params': head_params, 'lr': lr_head, 'weight_decay': weight_decay},
+    ]
+
+
 def build_optimizer(
     model: nn.Module,
     optimizer_name: str,
     lr: float,
     weight_decay: float,
+    lr_backbone: float | None = None,
+    lr_head: float | None = None,
 ) -> torch.optim.Optimizer:
-    """Build optimizer from config name over trainable parameters only."""
+    """Build optimizer from config name with optional Stage B differential learning rates."""
     key = optimizer_name.strip().lower()
     if key not in OPTIMIZER_REGISTRY:
         supported = ', '.join(sorted(OPTIMIZER_REGISTRY))
         raise ValueError(f"Unsupported optimizer '{optimizer_name}'. Expected one of: {supported}")
 
+    optimizer_cls = OPTIMIZER_REGISTRY[key]
+    diff_pair = _validate_diff_lr_pair(lr_backbone, lr_head, 'build_optimizer')
+    if diff_pair is not None:
+        param_groups = _build_diff_lr_param_groups(model, diff_pair[0], diff_pair[1], weight_decay)
+        return optimizer_cls(param_groups)
+
     trainable_params = [param for param in model.parameters() if param.requires_grad]
     if not trainable_params:
         raise ValueError('Cannot build optimizer: model has no trainable parameters.')
 
-    optimizer_cls = OPTIMIZER_REGISTRY[key]
     return optimizer_cls(trainable_params, lr=lr, weight_decay=weight_decay)
 
 
@@ -216,12 +287,17 @@ def restore_stage_modes(
     model: SwinTinyThermal,
     stage: str,
     unfreeze_stages: int = 1,
+    unfreeze_top_blocks: int | None = None,
 ) -> None:
     """Restore stage-specific train/eval module modes without calling model.train()."""
     if stage == 'A':
         freeze_backbone(model)
     elif stage == 'B':
-        unfreeze_stage_b(model, unfreeze_stages=unfreeze_stages)
+        unfreeze_stage_b(
+            model,
+            unfreeze_stages=unfreeze_stages,
+            unfreeze_top_blocks=unfreeze_top_blocks,
+        )
     else:
         raise ValueError(f"Unknown training stage '{stage}'. Expected 'A' or 'B'.")
 
@@ -473,6 +549,8 @@ class _StageSpec:
     best_checkpoint_path: str
     track_backbone_lr: bool
     assert_modes: Callable[[SwinTinyThermal], None]
+    lr_backbone: float | None = None
+    lr_head: float | None = None
 
 
 @dataclass(frozen=True)
@@ -539,6 +617,7 @@ def _append_csv_row(
 
 def _log_epoch_summary(
     metrics: _EpochMetrics,
+    lr_backbone: float,
     lr_head: float,
     global_epoch: int,
     stage_epoch: int,
@@ -547,12 +626,13 @@ def _log_epoch_summary(
 ) -> None:
     """Log a formatted single-line epoch summary via the logging module."""
     logging.info(
-        'Stage %s  Epoch %2d/%d (Tot %2d)  lr_head=%.2e  train_loss=%.4f (raw=%.4f)  '
+        'Stage %s  Epoch %2d/%d (Tot %2d)  lr_backbone=%.2e  lr_head=%.2e  train_loss=%.4f (raw=%.4f)  '
         'val_loss=%.4f  val_acc=%.4f  val_wF1=%.4f  val_mF1=%.4f  LowRec=%.1f%%  HighRec=%.1f%%',
         stage,
         stage_epoch,
         stage_epochs,
         global_epoch,
+        lr_backbone,
         lr_head,
         metrics.train_loss,
         metrics.train_loss_raw,
@@ -600,6 +680,18 @@ def _update_checkpoints(
     return best_stage_wf1, best_overall_wf1
 
 
+def _parse_optional_int(cfg: Mapping[str, Any], key: str) -> int | None:
+    """Extract an optional integer field from a config mapping."""
+    raw = cfg.get(key)
+    return int(raw) if raw is not None else None
+
+
+def _parse_optional_float(cfg: Mapping[str, Any], key: str) -> float | None:
+    """Extract an optional float field from a config mapping."""
+    raw = cfg.get(key)
+    return float(raw) if raw is not None else None
+
+
 def _run_stage(
     spec: _StageSpec,
     model: SwinTinyThermal,
@@ -617,14 +709,22 @@ def _run_stage(
 ) -> tuple[float, float]:
     """Execute all epochs for one transfer-learning stage and return best F1 scores."""
     unfreeze_stages = int(cfg['unfreeze_stages'])
+    unfreeze_top_blocks = _parse_optional_int(cfg, 'unfreeze_top_blocks')
     logging.info('=== Starting Stage %s (%d epochs) ===', spec.stage, spec.num_epochs)
-    restore_stage_modes(model, stage=spec.stage, unfreeze_stages=unfreeze_stages)
+    restore_stage_modes(
+        model,
+        stage=spec.stage,
+        unfreeze_stages=unfreeze_stages,
+        unfreeze_top_blocks=unfreeze_top_blocks,
+    )
 
     optimizer = build_optimizer(
         model=model,
         optimizer_name=str(cfg['optimizer']),
         lr=spec.lr,
         weight_decay=spec.weight_decay,
+        lr_backbone=spec.lr_backbone,
+        lr_head=spec.lr_head,
     )
     scheduler = build_scheduler(
         optimizer=optimizer,
@@ -640,7 +740,12 @@ def _run_stage(
 
     for stage_epoch in range(1, spec.num_epochs + 1):
         global_epoch = spec.epoch_offset + stage_epoch
-        restore_stage_modes(model, stage=spec.stage, unfreeze_stages=unfreeze_stages)
+        restore_stage_modes(
+            model,
+            stage=spec.stage,
+            unfreeze_stages=unfreeze_stages,
+            unfreeze_top_blocks=unfreeze_top_blocks,
+        )
         spec.assert_modes(model)
 
         train_loss, train_loss_raw, train_acc = train_one_epoch(
@@ -664,8 +769,13 @@ def _run_stage(
         )
 
         scheduler.step()
-        lr_head = float(scheduler.get_last_lr()[0])
-        lr_backbone = lr_head if spec.track_backbone_lr else 0.0
+        last_lrs = scheduler.get_last_lr()
+        if len(optimizer.param_groups) == 2:
+            lr_backbone = float(last_lrs[0])
+            lr_head = float(last_lrs[1])
+        else:
+            lr_head = float(last_lrs[0])
+            lr_backbone = lr_head if spec.track_backbone_lr else 0.0
 
         best_stage_wf1, best_overall_wf1 = _update_checkpoints(
             model=model,
@@ -692,7 +802,9 @@ def _run_stage(
         )
         _write_tensorboard_scalars(writer, metrics, lr_backbone, lr_head, global_epoch)
         _append_csv_row(log_path, metrics, lr_backbone, lr_head, global_epoch, spec.stage)
-        _log_epoch_summary(metrics, lr_head, global_epoch, stage_epoch, spec.num_epochs, spec.stage)
+        _log_epoch_summary(
+            metrics, lr_backbone, lr_head, global_epoch, stage_epoch, spec.num_epochs, spec.stage
+        )
 
     return best_stage_wf1, best_overall_wf1
 
@@ -718,10 +830,18 @@ def _init_csv_log(log_path: str) -> None:
 
 
 def _build_stage_specs(cfg: Mapping[str, Any]) -> tuple[_StageSpec, _StageSpec]:
-    """Construct Stage A and Stage B schedule specs from phase2_swin config."""
+    """Construct Stage A and Stage B schedule specs from Swin phase config."""
     stage_a_epochs = int(cfg['stage_a_epochs'])
     stage_b_epochs = int(cfg['stage_b_epochs'])
     unfreeze_stages = int(cfg['unfreeze_stages'])
+    unfreeze_top_blocks = _parse_optional_int(cfg, 'unfreeze_top_blocks')
+    diff_pair = _validate_diff_lr_pair(
+        _parse_optional_float(cfg, 'lr_stage_b_backbone'),
+        _parse_optional_float(cfg, 'lr_stage_b_head'),
+        'config (lr_stage_b_backbone / lr_stage_b_head)',
+    )
+    lr_stage_b_backbone, lr_stage_b_head = diff_pair if diff_pair is not None else (None, None)
+
     return (
         _StageSpec(
             stage='A',
@@ -742,38 +862,63 @@ def _build_stage_specs(cfg: Mapping[str, Any]) -> tuple[_StageSpec, _StageSpec]:
             best_checkpoint_path=str(cfg['out_checkpoint_best_stage_b']),
             track_backbone_lr=True,
             assert_modes=lambda target: assert_stage_b_modes(
-                target, unfreeze_stages=unfreeze_stages
+                target,
+                unfreeze_stages=unfreeze_stages,
+                unfreeze_top_blocks=unfreeze_top_blocks,
             ),
+            lr_backbone=lr_stage_b_backbone,
+            lr_head=lr_stage_b_head,
         ),
     )
 
 
-def run_training(cfg_all: Mapping[str, Any]) -> dict[str, float]:
-    """Execute the full config-driven Phase 2 Swin-Tiny training pipeline."""
-    cfg = cfg_all['phase2_swin']
-    set_seed(int(cfg_all['seed']))
-    ensure_dirs(cfg)
-
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    use_amp = bool(cfg['use_amp']) and (device.type == 'cuda')
-    logging.info('Phase 2 Swin-Tiny training starting on %s (AMP=%s)', device, use_amp)
-
-    manifest_path = project_path(str(cfg_all['phase0_outputs']['preprocessing_manifest']))
-    verify_split_counts(manifest_path)
-
-    train_loader, val_loader = build_dataloaders(manifest_path, cfg, phase='2_swin')
-    class_weights = compute_3class_weights(
-        manifest_path,
-        num_classes=int(cfg['num_classes']),
-    ).to(device)
-    model = build_swin_tiny(
+def _build_swin_model_from_cfg(cfg: Mapping[str, Any]) -> SwinTinyThermal:
+    """Build SwinTinyThermal forwarding optional Swin 2.1 architecture config keys."""
+    return build_swin_tiny(
         model_name=str(cfg['model']),
         num_classes=int(cfg['num_classes']),
         pretrained=bool(cfg['pretrained']),
         dropout=float(cfg['dropout']),
         pad_width=(int(cfg['pad_left']), int(cfg['pad_right'])),
         pad_height=(int(cfg['pad_top']), int(cfg['pad_bottom'])),
+        pool_type=str(cfg.get('pool_type', 'gap')),
+        head_type=str(cfg.get('head_type', 'linear')),
+        head_bottleneck_dim=_parse_optional_int(cfg, 'head_bottleneck_dim'),
+        head_dropout_1=_parse_optional_float(cfg, 'head_dropout_1'),
+        head_dropout_2=_parse_optional_float(cfg, 'head_dropout_2'),
+        drop_path_rate=_parse_optional_float(cfg, 'drop_path_rate'),
+    )
+
+
+def run_training(
+    cfg_all: Mapping[str, Any],
+    phase: str = 'phase2_swin',
+) -> dict[str, float]:
+    """Execute the full config-driven Phase 2 / 2.1 Swin-Tiny training pipeline."""
+    if phase not in TRAIN_PHASE_TO_DATASET_PHASE:
+        supported = ', '.join(sorted(TRAIN_PHASE_TO_DATASET_PHASE))
+        raise ValueError(f"Unsupported Swin training phase '{phase}'. Expected one of: {supported}")
+    if phase not in cfg_all:
+        raise KeyError(f"Phase key '{phase}' not found in config.yaml.")
+
+    dataset_phase = TRAIN_PHASE_TO_DATASET_PHASE[phase]
+    cfg = cfg_all[phase]
+    set_seed(int(cfg_all['seed']))
+    ensure_dirs(cfg)
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    use_amp = bool(cfg['use_amp']) and (device.type == 'cuda')
+    logging.info('Swin-Tiny training [%s] starting on %s (AMP=%s)', phase, device, use_amp)
+
+    manifest_path = project_path(str(cfg_all['phase0_outputs']['preprocessing_manifest']))
+    verify_split_counts(manifest_path)
+
+    train_loader, val_loader = build_dataloaders(manifest_path, cfg, phase=dataset_phase)
+    class_weights = compute_3class_weights(
+        manifest_path,
+        num_classes=int(cfg['num_classes']),
     ).to(device)
+    model = _build_swin_model_from_cfg(cfg).to(device)
 
     criterion = OrdinalWeightedCELoss(
         class_weights=class_weights,
@@ -819,7 +964,8 @@ def run_training(cfg_all: Mapping[str, Any]) -> dict[str, float]:
         stage_a_epochs=int(cfg['stage_a_epochs']),
     )
     logging.info(
-        'Phase 2 Swin-Tiny training complete. Best val wF1: Stage A=%.4f, Stage B=%.4f, Overall=%.4f',
+        'Swin-Tiny training [%s] complete. Best val wF1: Stage A=%.4f, Stage B=%.4f, Overall=%.4f',
+        phase,
         stage_best_scores.get('A', -1.0),
         stage_best_scores.get('B', -1.0),
         best_overall_wf1,
@@ -832,8 +978,9 @@ def run_training(cfg_all: Mapping[str, Any]) -> dict[str, float]:
 
 
 def main() -> None:
-    """Load config.yaml and launch Phase 2 Swin-Tiny training."""
-    run_training(load_config())
+    """Parse CLI args, load config.yaml, and launch Swin-Tiny training."""
+    args = parse_args()
+    run_training(load_config(), phase=args.phase)
 
 
 if __name__ == '__main__':

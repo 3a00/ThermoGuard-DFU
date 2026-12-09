@@ -5,14 +5,14 @@ Import from any script:
     from datasets.thermal_dataset import CLASS_NAMES_3, SEVERITY_MAP   # Phase 1.1+
     from datasets.thermal_dataset import build_tta_transforms           # Phase 1.2+
 
-Supports six phase pipelines via the `phase` parameter:
+Supports seven phase pipelines via the `phase` parameter:
 
   phase='1_0'  (default):
     - Deterministic NEAREST resize to (resize_h, resize_w) from config['phase1_0'].
     - 6-class labels: Healthy, DM_Grade0, DM_Grade1, DM_Grade2, DM_Grade3, DM_Grade4.
     - On-the-fly augmentation (train split only) using Phase 1.0 config.
 
-  phase='1_1' / '1_2' / '2' / '2_swin' / '2_fastvit':
+  phase='1_1' / '1_2' / '2' / '2_swin' / '2_1_swin' / '2_fastvit':
     - Binary mask derived from original 128x64 array (arr > 0.0), NEAREST-resized to
       (resize_h, resize_w) -- stays hard/binary, no blending.
     - Bilinear resize of temperature values to (resize_h, resize_w).
@@ -82,6 +82,7 @@ PHASE_CONFIG_MAP = {
     '1_2': 'phase1_2',
     '2': 'phase2',
     '2_swin': 'phase2_swin',
+    '2_1_swin': 'phase2_1_swin',
     '2_fastvit': 'phase2_fastvit',
 }
 
@@ -191,7 +192,7 @@ class ThermalDataset(Dataset):
         split:         One of 'train', 'val', 'test'.
         manifest_path: Path to preprocessing_manifest.csv (Phase 0.7, read-only).
         augment:       If True, apply on-the-fly augmentations. Forced False for val/test.
-        phase:         One of '1_0', '1_1', '1_2', '2', '2_swin', '2_fastvit'.
+        phase:         One of '1_0', '1_1', '1_2', '2', '2_swin', '2_1_swin', '2_fastvit'.
                        Controls resize mode, resolution, channels, and label mapping.
     """
 
@@ -262,7 +263,7 @@ class ThermalDataset(Dataset):
             )  # (1, resize_h, resize_w)
             label = CLASS_INDEX_MAP[row['model_class']]
 
-        else:  # phases '1_1', '1_2', '2', '2_swin', '2_fastvit' -- bilinear + NEAREST mask
+        else:  # phases '1_1', '1_2', '2', '2_swin', '2_1_swin', '2_fastvit' -- bilinear + NEAREST mask
             # Step 1: Binary mask from ORIGINAL array (arr > 0.0), NEAREST-resized.
             # Phase 0.7 pinned background to exactly 0.0 -- inheriting that segmentation.
             # NEAREST keeps the mask hard/binary (no blending).
@@ -306,6 +307,7 @@ if __name__ == '__main__':
         ('Phase 1.2 pipeline', '1_2', CLASS_NAMES_3),
         ('Phase 2 ViT pipeline', '2', CLASS_NAMES_3),
         ('Phase 2 Swin pipeline', '2_swin', CLASS_NAMES_3),
+        ('Phase 2.1 Swin pipeline', '2_1_swin', CLASS_NAMES_3),
         ('Phase 2 FastViT pipeline', '2_fastvit', CLASS_NAMES_3),
     ]
     for title, phase_name, label_names in phase_specs:
@@ -316,7 +318,7 @@ if __name__ == '__main__':
             logging.info('  [%s] shape=%s  label=%d (%s)', split, img.shape, lbl, label_names[lbl])
 
     logging.info('--- TTA transforms ---')
-    for phase_name in ('1_2', '2_swin', '2_fastvit'):
+    for phase_name in ('1_2', '2_swin', '2_1_swin', '2_fastvit'):
         cfg_key = PHASE_CONFIG_MAP[phase_name]
         tta = build_tta_transforms(_CFG[cfg_key])
         ds_test = ThermalDataset('test', manifest, augment=False, phase=phase_name)

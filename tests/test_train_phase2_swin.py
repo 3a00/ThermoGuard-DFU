@@ -1,7 +1,9 @@
 """Unit and integration tests for Phase 2 Swin-Tiny training pipeline."""
 
 import copy
+import math
 import os
+import subprocess
 import sys
 import tempfile
 from typing import Sized, cast
@@ -31,6 +33,7 @@ from src.train_phase2_swin import (  # noqa: E402
     build_scheduler,
     compute_3class_weights,
     evaluate,
+    parse_args,
     restore_stage_modes,
     run_training,
     train_one_epoch,
@@ -362,6 +365,176 @@ class TestTrainPhase2Swin(unittest.TestCase):
             self.assertGreater(os.path.getsize(swin_cfg['out_curves_plot']), 0)
             tb_files = os.listdir(swin_cfg['out_tensorboard_dir'])
             self.assertTrue(any('tfevents' in name for name in tb_files))
+
+    def test_08_parse_args_and_phase_cli_support(self) -> None:
+        """Parse --phase defaulting to phase2_swin and supporting phase2_1_swin."""
+        default_args = parse_args([])
+        self.assertEqual(default_args.phase, 'phase2_swin')
+
+        opt_args = parse_args(['--phase', 'phase2_1_swin'])
+        self.assertEqual(opt_args.phase, 'phase2_1_swin')
+
+        with self.assertRaises(SystemExit):
+            parse_args(['--phase', 'phase2_fastvit'])
+
+        help_res = subprocess.run(
+            [sys.executable, 'src/train_phase2_swin.py', '--help'],
+            capture_output=True,
+            text=True,
+            cwd=PROJECT_ROOT,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn('--phase', help_res.stdout)
+        self.assertIn('phase2_swin', help_res.stdout)
+        self.assertIn('phase2_1_swin', help_res.stdout)
+
+    def _build_swin_from_cfg(self, swin_cfg: dict) -> SwinTinyThermal:
+        """Instantiate un-pretrained SwinTinyThermal from a phase config dictionary."""
+        return build_swin_tiny(
+            model_name=swin_cfg['model'],
+            num_classes=int(swin_cfg['num_classes']),
+            pretrained=False,
+            dropout=float(swin_cfg['dropout']),
+            pad_width=(int(swin_cfg['pad_left']), int(swin_cfg['pad_right'])),
+            pad_height=(int(swin_cfg['pad_top']), int(swin_cfg['pad_bottom'])),
+            pool_type=str(swin_cfg.get('pool_type', 'gap')),
+            head_type=str(swin_cfg.get('head_type', 'linear')),
+            head_bottleneck_dim=swin_cfg.get('head_bottleneck_dim'),
+            head_dropout_1=swin_cfg.get('head_dropout_1'),
+            head_dropout_2=swin_cfg.get('head_dropout_2'),
+            drop_path_rate=swin_cfg.get('drop_path_rate'),
+        )
+
+    def test_09_differential_lr_optimizer_top_blocks_and_cosine_decay(self) -> None:
+        """Construct 2-group Stage B differential LR optimizer with unfreeze_top_blocks=1."""
+        cfg_2_1 = self.cfg_all['phase2_1_swin']
+        model = self._build_swin_from_cfg(cfg_2_1)
+
+        # Partial differential LR arguments must fail fast
+        restore_stage_modes(model, stage='B', unfreeze_stages=1, unfreeze_top_blocks=1)
+        assert_stage_b_modes(model, unfreeze_stages=1, unfreeze_top_blocks=1)
+        with self.assertRaises(ValueError):
+            build_optimizer(model, 'adamw', lr=1e-4, weight_decay=1e-2, lr_backbone=2e-5)
+        with self.assertRaises(ValueError):
+            build_optimizer(model, 'adamw', lr=1e-4, weight_decay=1e-2, lr_head=1e-4)
+
+        # Differential LR cannot be built in Stage A when backbone has no trainable params
+        restore_stage_modes(model, stage='A', unfreeze_stages=1, unfreeze_top_blocks=1)
+        with self.assertRaises(ValueError):
+            build_optimizer(
+                model,
+                'adamw',
+                lr=1e-3,
+                weight_decay=1e-4,
+                lr_backbone=2e-5,
+                lr_head=1e-4,
+            )
+
+        # Stage B differential LR: group 0 = trainable backbone, group 1 = trainable head
+        restore_stage_modes(model, stage='B', unfreeze_stages=1, unfreeze_top_blocks=1)
+        assert_stage_b_modes(model, unfreeze_stages=1, unfreeze_top_blocks=1)
+        optimizer = build_optimizer(
+            model=model,
+            optimizer_name=str(cfg_2_1['optimizer']),
+            lr=float(cfg_2_1['lr_stage_b']),
+            weight_decay=float(cfg_2_1['weight_decay_stage_b']),
+            lr_backbone=float(cfg_2_1['lr_stage_b_backbone']),
+            lr_head=float(cfg_2_1['lr_stage_b_head']),
+        )
+        self.assertEqual(len(optimizer.param_groups), 2)
+
+        expected_backbone_params = [
+            param for param in model.backbone.parameters() if param.requires_grad
+        ]
+        expected_head_params = [
+            param for param in model.head.parameters() if param.requires_grad
+        ]
+        self.assertEqual(len(optimizer.param_groups[0]['params']), len(expected_backbone_params))
+        self.assertEqual(len(optimizer.param_groups[1]['params']), len(expected_head_params))
+        self.assertEqual(
+            {id(param) for param in optimizer.param_groups[0]['params']},
+            {id(param) for param in expected_backbone_params},
+        )
+        self.assertEqual(
+            {id(param) for param in optimizer.param_groups[1]['params']},
+            {id(param) for param in expected_head_params},
+        )
+        self.assertAlmostEqual(optimizer.param_groups[0]['lr'], 2.0e-5, places=9)
+        self.assertAlmostEqual(optimizer.param_groups[1]['lr'], 1.0e-4, places=9)
+        self.assertAlmostEqual(optimizer.param_groups[0]['weight_decay'], 1.0e-2, places=9)
+        self.assertAlmostEqual(optimizer.param_groups[1]['weight_decay'], 1.0e-2, places=9)
+
+        t_max = int(cfg_2_1['stage_b_epochs'])
+        eta_min = float(cfg_2_1['eta_min'])
+        scheduler = build_scheduler(optimizer, str(cfg_2_1['scheduler']), t_max, eta_min)
+        optimizer.step()
+        scheduler.step()
+        lrs_ep1 = scheduler.get_last_lr()
+        expected_bb_ep1 = eta_min + (2.0e-5 - eta_min) * 0.5 * (1.0 + math.cos(math.pi / t_max))
+        expected_hd_ep1 = eta_min + (1.0e-4 - eta_min) * 0.5 * (1.0 + math.cos(math.pi / t_max))
+        self.assertAlmostEqual(lrs_ep1[0], expected_bb_ep1, places=10)
+        self.assertAlmostEqual(lrs_ep1[1], expected_hd_ep1, places=10)
+
+        for _ in range(t_max - 1):
+            optimizer.step()
+            scheduler.step()
+        lrs_end = scheduler.get_last_lr()
+        self.assertAlmostEqual(lrs_end[0], eta_min, places=10)
+        self.assertAlmostEqual(lrs_end[1], eta_min, places=10)
+
+    def test_10_run_training_phase2_1_swin_diff_lr_smoke(self) -> None:
+        """Run 1+2 epoch phase2_1_swin smoke training and verify differential LRs & artifacts."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_copy = copy.deepcopy(self.cfg_all)
+            swin_cfg = cfg_copy['phase2_1_swin']
+            swin_cfg['pretrained'] = False
+            swin_cfg['stage_a_epochs'] = 1
+            swin_cfg['stage_b_epochs'] = 2
+            swin_cfg['out_checkpoint_best'] = os.path.join(tmpdir, 'checkpoints', 'best.pth')
+            swin_cfg['out_checkpoint_best_stage_a'] = os.path.join(
+                tmpdir, 'checkpoints', 'best_a.pth'
+            )
+            swin_cfg['out_checkpoint_best_stage_b'] = os.path.join(
+                tmpdir, 'checkpoints', 'best_b.pth'
+            )
+            swin_cfg['out_checkpoint_last'] = os.path.join(tmpdir, 'checkpoints', 'last.pth')
+            swin_cfg['out_metrics_log'] = os.path.join(tmpdir, 'metrics', 'log.csv')
+            swin_cfg['out_curves_plot'] = os.path.join(tmpdir, 'plots', 'curves.png')
+            swin_cfg['out_tensorboard_dir'] = os.path.join(tmpdir, 'tensorboard')
+
+            summary = run_training(cfg_copy, phase='phase2_1_swin')
+            self.assertIn('best_val_wf1_overall', summary)
+
+            # Checkpoint must load strictly into a Swin 2.1 masked_concat + bottleneck model
+            eval_model = self._build_swin_from_cfg(swin_cfg)
+            ckpt_best = torch.load(
+                swin_cfg['out_checkpoint_best'], map_location='cpu', weights_only=False
+            )
+            eval_model.load_state_dict(ckpt_best['model_state_dict'], strict=True)
+
+            # Stage B checkpoint optimizer must carry 2 parameter groups
+            ckpt_b = torch.load(
+                swin_cfg['out_checkpoint_best_stage_b'], map_location='cpu', weights_only=False
+            )
+            self.assertEqual(len(ckpt_b['optimizer_state_dict']['param_groups']), 2)
+
+            log_df = pd.read_csv(swin_cfg['out_metrics_log'])
+            self.assertEqual(len(log_df), 3)
+            self.assertEqual(list(log_df['stage']), ['A', 'B', 'B'])
+            self.assertAlmostEqual(float(log_df.iloc[0]['lr_backbone']), 0.0, places=9)
+            # Stage B epoch 1 of 2: cosine halfway between base_lr and eta_min (1e-6)
+            self.assertAlmostEqual(float(log_df.iloc[1]['lr_backbone']), 1.05e-5, places=9)
+            self.assertAlmostEqual(float(log_df.iloc[1]['lr_head']), 5.05e-5, places=9)
+            # Stage B epoch 2 of 2: cosine reaches eta_min (1e-6)
+            self.assertAlmostEqual(float(log_df.iloc[2]['lr_backbone']), 1.0e-6, places=9)
+            self.assertAlmostEqual(float(log_df.iloc[2]['lr_head']), 1.0e-6, places=9)
+
+            self.assertGreater(os.path.getsize(swin_cfg['out_curves_plot']), 0)
+            tb_files = os.listdir(swin_cfg['out_tensorboard_dir'])
+            self.assertTrue(any('tfevents' in name for name in tb_files))
+
+            with self.assertRaises(ValueError):
+                run_training(cfg_copy, phase='phase2_invalid')
 
 
 if __name__ == '__main__':

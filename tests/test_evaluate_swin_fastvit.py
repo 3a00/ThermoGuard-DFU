@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from typing import TYPE_CHECKING, cast
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +29,9 @@ from src.evaluate import (  # noqa: E402
     run_phase2_benchmark_evaluation,
 )
 
+if TYPE_CHECKING:
+    from src.models.swin_tiny import SwinTinyThermal
+
 
 class TestEvaluateSwinFastViT(unittest.TestCase):
     """Behavior tests at the public seams of src.evaluate for Swin and FastViT."""
@@ -42,6 +46,10 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
         args_swin = parse_args(['--phase', 'phase2_swin'])
         self.assertEqual(args_swin.phase, 'phase2_swin')
         self.assertEqual(args_swin.checkpoint, 'all')
+
+        args_swin_21 = parse_args(['--phase', 'phase2_1_swin'])
+        self.assertEqual(args_swin_21.phase, 'phase2_1_swin')
+        self.assertEqual(args_swin_21.checkpoint, 'all')
 
         args_fastvit = parse_args(['--phase', 'phase2_fastvit', '--checkpoint', 'stage_b'])
         self.assertEqual(args_fastvit.phase, 'phase2_fastvit')
@@ -68,18 +76,40 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
         self.assertEqual(help_res.returncode, 0)
         self.assertIn('--checkpoint', help_res.stdout)
         self.assertIn('phase2_swin', help_res.stdout)
+        self.assertIn('phase2_1_swin', help_res.stdout)
         self.assertIn('phase2_fastvit', help_res.stdout)
 
     def test_02_build_phase2_benchmark_model_dispatch(self) -> None:
-        """Build SwinTinyThermal and FastViTThermal cleanly from config.yaml."""
+        """Build SwinTinyThermal (2.0 & 2.1) and FastViTThermal cleanly from config.yaml."""
         swin_cfg = dict(self.cfg_all['phase2_swin'])
         swin_cfg['pretrained'] = False
-        swin_model = build_phase2_benchmark_model('phase2_swin', swin_cfg)
-        self.assertIsInstance(swin_model, nn.Module)
-        self.assertEqual(type(swin_model).__name__, 'SwinTinyThermal')
+        swin_raw = build_phase2_benchmark_model('phase2_swin', swin_cfg)
+        self.assertIsInstance(swin_raw, nn.Module)
+        self.assertEqual(type(swin_raw).__name__, 'SwinTinyThermal')
+        swin_model = cast('SwinTinyThermal', swin_raw)
+        self.assertEqual(swin_model.pool_type, 'gap')
+        self.assertEqual(swin_model.head_type, 'linear')
         self.assertEqual((swin_model.pad_left, swin_model.pad_right), (56, 56))
         out_swin = swin_model(torch.randn(2, 3, swin_cfg['resize_h'], swin_cfg['resize_w']))
         self.assertEqual(out_swin.shape, (2, 3))
+
+        swin21_cfg = dict(self.cfg_all['phase2_1_swin'])
+        swin21_cfg['pretrained'] = False
+        swin21_raw = build_phase2_benchmark_model('phase2_1_swin', swin21_cfg)
+        self.assertIsInstance(swin21_raw, nn.Module)
+        self.assertEqual(type(swin21_raw).__name__, 'SwinTinyThermal')
+        swin21_model = cast('SwinTinyThermal', swin21_raw)
+        self.assertEqual(swin21_model.pool_type, 'masked_concat')
+        self.assertEqual(swin21_model.head_type, 'bottleneck')
+        self.assertAlmostEqual(float(swin21_model.drop_path_rate or 0.0), 0.2, places=6)
+        head_first_linear = list(swin21_model.head.children())[1]
+        self.assertIsInstance(head_first_linear, nn.Linear)
+        assert isinstance(head_first_linear, nn.Linear)
+        self.assertEqual((head_first_linear.in_features, head_first_linear.out_features), (1536, 256))
+        out_swin21 = swin21_model(
+            torch.randn(2, 3, swin21_cfg['resize_h'], swin21_cfg['resize_w'])
+        )
+        self.assertEqual(out_swin21.shape, (2, 3))
 
         fastvit_cfg = dict(self.cfg_all['phase2_fastvit'])
         fastvit_cfg['pretrained'] = False
@@ -436,37 +466,32 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
                     device=device,
                 )
 
-    def test_06_main_cli_default_all_and_cm_sample_totals(self) -> None:
-        """Verify main() default --checkpoint all and exact 52/52/416 CM matrix totals."""
+    def _assert_checkpoint_all_cm_totals(
+        self,
+        phase: str,
+        epoch_by_scope: dict[str, int],
+    ) -> dict[str, dict]:
+        """Run main() with --checkpoint all and verify 52/52/416 CM totals and metadata."""
         from src import evaluate as eval_mod  # noqa: E402
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            cfg_copy = self._make_temp_phase_cfg(tmpdir, 'phase2_fastvit')
-            phase_cfg = cfg_copy['phase2_fastvit']
-            self._save_dummy_checkpoint(
-                'phase2_fastvit',
-                phase_cfg,
-                phase_cfg['out_checkpoint_best'],
-                epoch=22,
-                stage='B',
-                val_wf1=0.77,
-            )
-            self._save_dummy_checkpoint(
-                'phase2_fastvit',
-                phase_cfg,
-                phase_cfg['out_checkpoint_best_stage_a'],
-                epoch=3,
-                stage='A',
-                val_wf1=0.61,
-            )
-            self._save_dummy_checkpoint(
-                'phase2_fastvit',
-                phase_cfg,
-                phase_cfg['out_checkpoint_best_stage_b'],
-                epoch=22,
-                stage='B',
-                val_wf1=0.77,
-            )
+            cfg_copy = self._make_temp_phase_cfg(tmpdir, phase)
+            phase_cfg = cfg_copy[phase]
+            stage_by_scope = {'overall': 'B', 'stage_a': 'A', 'stage_b': 'B'}
+            ckpt_keys = {
+                'overall': 'out_checkpoint_best',
+                'stage_a': 'out_checkpoint_best_stage_a',
+                'stage_b': 'out_checkpoint_best_stage_b',
+            }
+            for scope, ckpt_key in ckpt_keys.items():
+                self._save_dummy_checkpoint(
+                    phase,
+                    phase_cfg,
+                    phase_cfg[ckpt_key],
+                    epoch=epoch_by_scope[scope],
+                    stage=stage_by_scope[scope],
+                    val_wf1=0.77,
+                )
 
             recorded_cms: list[tuple[str | None, int, tuple[int, ...]]] = []
             orig_save_cm = eval_mod.save_confusion_matrix
@@ -477,7 +502,7 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
                 return orig_save_cm(cm, out_path, label_names, title=title)
 
             with (
-                patch.object(sys, 'argv', ['src/evaluate.py', '--phase', 'phase2_fastvit']),
+                patch.object(sys, 'argv', ['src/evaluate.py', '--phase', phase]),
                 patch('src.evaluate.yaml.safe_load', return_value=cfg_copy),
                 patch('src.evaluate.save_confusion_matrix', side_effect=_spy_save_cm),
             ):
@@ -492,6 +517,33 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
                 self.assertEqual((tta_avg_cm[1], tta_avg_cm[2]), (52, (3, 3)))
                 self.assertIn('n=416 views: 52 feet x 8 TTA', tta_view_cm[0] or '')
                 self.assertEqual((tta_view_cm[1], tta_view_cm[2]), (416, (3, 3)))
+
+            expected_stages = {'overall': 'Stage B', 'stage_a': 'Stage A', 'stage_b': 'Stage B'}
+            summaries: dict[str, dict] = {}
+            for scope in ('overall', 'stage_a', 'stage_b'):
+                eval_out = phase_cfg['eval_outputs'][scope]
+                for key, path in eval_out.items():
+                    self.assertTrue(os.path.exists(path), f'Missing {scope}.{key}: {path}')
+                    self.assertGreater(os.path.getsize(path), 0)
+                with open(eval_out['anti_mirror_json']) as f_json:
+                    summary = json.load(f_json)
+                self.assertEqual(summary['phase'], phase)
+                self.assertEqual(summary['checkpoint_scope'], scope)
+                self.assertEqual(summary['checkpoint_epoch'], epoch_by_scope[scope])
+                self.assertIn(expected_stages[scope], summary['stage_provenance'])
+                self.assertEqual(summary['total_test_feet'], 52)
+                self.assertEqual(summary['total_test_subjects'], 26)
+                summaries[scope] = summary
+
+            self._assert_no_mcnemar_artifacts(tmpdir)
+            return summaries
+
+    def test_06_main_cli_default_all_and_cm_sample_totals(self) -> None:
+        """Verify main() default --checkpoint all and exact 52/52/416 CM matrix totals."""
+        self._assert_checkpoint_all_cm_totals(
+            'phase2_fastvit',
+            {'overall': 22, 'stage_a': 3, 'stage_b': 22},
+        )
 
     def test_07_legacy_phases_unaffected(self) -> None:
         """Verify legacy phase1_0, phase1_1, phase1_2, and phase2 evaluation paths work unchanged."""
@@ -565,6 +617,13 @@ class TestEvaluateSwinFastViT(unittest.TestCase):
                 p2_summary = json.load(f_json)
             self.assertIn('anti_mirror_check_passed', p2_summary)
             self.assertTrue(os.path.exists(cfg_copy['phase2']['out_mcnemar_json']))
+
+    def test_08_phase2_1_swin_checkpoint_all_evaluation_and_cm_totals(self) -> None:
+        """Evaluate --phase phase2_1_swin --checkpoint all with Swin 2.1 head/pooling and 3 CMs."""
+        self._assert_checkpoint_all_cm_totals(
+            'phase2_1_swin',
+            {'overall': 24, 'stage_a': 6, 'stage_b': 24},
+        )
 
 
 if __name__ == '__main__':

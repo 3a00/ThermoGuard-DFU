@@ -537,6 +537,114 @@ phase2_swin:
       cm_tta_per_view_plot: "outputs/phase2_swin/plots/stage_b/phase2_swin_stage_b_confusion_matrix_tta_per_view.png"
 
 # ---------------------------------------------------------------------------
+# Phase 2.1 Swin — Swin-Tiny Optimized (Masked ConcatPool + Bottleneck + Top-Block)
+# ---------------------------------------------------------------------------
+phase2_1_swin:
+  # Architecture & Head
+  model:               "swin_tiny_patch4_window7_224.ms_in1k"
+  pretrained:          true
+  num_classes:         3   # Healthy=0, Low_Severity=1, High_Severity=2
+  dropout:             0.3
+  drop_path_rate:      0.2
+  pool_type:           "masked_concat"
+  head_type:           "bottleneck"
+  head_bottleneck_dim: 256
+  head_dropout_1:      0.4
+  head_dropout_2:      0.3
+  unfreeze_stages:     1   # Stage B base stage scope
+  unfreeze_top_blocks: 1   # Stage B unfreezes layers[3].blocks[-1], norm, and head
+
+  # Input contract (128x64 -> 224x112 bilinear+mask; symmetric 56px pad -> 224x224)
+  in_channels:        3
+  resize_h:           224
+  resize_w:           112
+  pad_left:           56
+  pad_right:          56
+  pad_top:            0
+  pad_bottom:         0
+  normalize_mean_std: false
+
+  # Two-stage transfer learning & Differential-LR AdamW
+  stage_a_epochs:       8
+  stage_b_epochs:       45
+  optimizer:            "adamw"
+  lr_stage_a:           1.0e-3
+  lr_stage_b:           1.0e-4
+  lr_stage_b_backbone:  2.0e-5
+  lr_stage_b_head:      1.0e-4
+  weight_decay_stage_a: 1.0e-4
+  weight_decay_stage_b: 1.0e-2
+  max_grad_norm:        1.0
+  scheduler:            "cosine"
+  eta_min:              1.0e-6
+
+  # DataLoader & precision (GTX 1650 defaults — AGENTS.md)
+  batch_size:  16
+  num_workers: 2
+  pin_memory:  true
+  drop_last:   false
+  use_amp:     true
+
+  # On-the-fly augmentation (train split only; identical to Phase 1.1/1.2/2; NO flips)
+  augment_rotation_deg:      10
+  augment_translate:         0.05
+  augment_scale_min:         0.95
+  augment_scale_max:         1.05
+  augment_erasing_p:         0.1
+  augment_erasing_scale_min: 0.02
+  augment_erasing_scale_max: 0.05
+  augment_erasing_ratio_min: 0.3
+  augment_erasing_ratio_max: 3.3
+  augment_erasing_value:     0
+  augment_noise_std:         0.01
+
+  # Ordinal-aware loss (training only; val/test use plain CrossEntropyLoss)
+  ordinal_under_penalty: 2.0
+  ordinal_over_penalty:  1.0
+
+  # Test-time augmentation (for visual confusion matrix plots ONLY; never scalar metrics)
+  tta_n_augments:   8
+  tta_rotation_deg: 5
+  tta_translate:    0.03
+  tta_scale_min:    0.97
+  tta_scale_max:    1.03
+
+  # Outputs (all project-relative under outputs/phase2_1_swin/; NO McNemar key)
+  out_checkpoint_best:         "outputs/phase2_1_swin/checkpoints/phase2_1_swin_best_val_f1.pth"
+  out_checkpoint_best_stage_a: "outputs/phase2_1_swin/checkpoints/phase2_1_swin_best_stage_a_val_f1.pth"
+  out_checkpoint_best_stage_b: "outputs/phase2_1_swin/checkpoints/phase2_1_swin_best_stage_b_val_f1.pth"
+  out_checkpoint_last:         "outputs/phase2_1_swin/checkpoints/phase2_1_swin_last_epoch.pth"
+  out_metrics_log:             "outputs/phase2_1_swin/metrics/phase2_1_swin_training_log.csv"
+  out_curves_plot:             "outputs/phase2_1_swin/plots/phase2_1_swin_training_curves.png"
+  out_tensorboard_dir:         "outputs/phase2_1_swin/tensorboard"
+
+  eval_outputs:
+    overall:
+      test_report:          "outputs/phase2_1_swin/metrics/phase2_1_swin_test_classification_report.csv"
+      test_preds:           "outputs/phase2_1_swin/metrics/phase2_1_swin_test_predictions.csv"
+      subject_report:       "outputs/phase2_1_swin/metrics/phase2_1_swin_test_subject_report.csv"
+      anti_mirror_json:     "outputs/phase2_1_swin/metrics/phase2_1_swin_anti_mirror_summary.json"
+      cm_plot:              "outputs/phase2_1_swin/plots/phase2_1_swin_confusion_matrix.png"
+      cm_tta_avg_plot:      "outputs/phase2_1_swin/plots/phase2_1_swin_confusion_matrix_tta_avg.png"
+      cm_tta_per_view_plot: "outputs/phase2_1_swin/plots/phase2_1_swin_confusion_matrix_tta_per_view.png"
+    stage_a:
+      test_report:          "outputs/phase2_1_swin/metrics/stage_a/phase2_1_swin_stage_a_test_classification_report.csv"
+      test_preds:           "outputs/phase2_1_swin/metrics/stage_a/phase2_1_swin_stage_a_test_predictions.csv"
+      subject_report:       "outputs/phase2_1_swin/metrics/stage_a/phase2_1_swin_stage_a_test_subject_report.csv"
+      anti_mirror_json:     "outputs/phase2_1_swin/metrics/stage_a/phase2_1_swin_stage_a_anti_mirror_summary.json"
+      cm_plot:              "outputs/phase2_1_swin/plots/stage_a/phase2_1_swin_stage_a_confusion_matrix.png"
+      cm_tta_avg_plot:      "outputs/phase2_1_swin/plots/stage_a/phase2_1_swin_stage_a_confusion_matrix_tta_avg.png"
+      cm_tta_per_view_plot: "outputs/phase2_1_swin/plots/stage_a/phase2_1_swin_stage_a_confusion_matrix_tta_per_view.png"
+    stage_b:
+      test_report:          "outputs/phase2_1_swin/metrics/stage_b/phase2_1_swin_stage_b_test_classification_report.csv"
+      test_preds:           "outputs/phase2_1_swin/metrics/stage_b/phase2_1_swin_stage_b_test_predictions.csv"
+      subject_report:       "outputs/phase2_1_swin/metrics/stage_b/phase2_1_swin_stage_b_test_subject_report.csv"
+      anti_mirror_json:     "outputs/phase2_1_swin/metrics/stage_b/phase2_1_swin_stage_b_anti_mirror_summary.json"
+      cm_plot:              "outputs/phase2_1_swin/plots/stage_b/phase2_1_swin_stage_b_confusion_matrix.png"
+      cm_tta_avg_plot:      "outputs/phase2_1_swin/plots/stage_b/phase2_1_swin_stage_b_confusion_matrix_tta_avg.png"
+      cm_tta_per_view_plot: "outputs/phase2_1_swin/plots/stage_b/phase2_1_swin_stage_b_confusion_matrix_tta_per_view.png"
+
+# ---------------------------------------------------------------------------
 # Phase 2 FastViT — FastViT-SA12 Hybrid RepMixer + Self-Attention
 # ---------------------------------------------------------------------------
 phase2_fastvit:

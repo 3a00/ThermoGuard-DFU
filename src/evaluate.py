@@ -1,6 +1,6 @@
 """Phase-aware Test-Set Evaluation Script.
 
-Supports Phase 1.0, Phase 1.1, Phase 1.2, Phase 2 (ViT-Tiny), Phase 2 Swin-Tiny,
+Supports Phase 1.0, Phase 1.1, Phase 1.2, Phase 2 (ViT-Tiny), Phase 2 / 2.1 Swin-Tiny,
 and Phase 2 FastViT-SA12 via --phase (and --checkpoint for Swin/FastViT).
 
 Usage:
@@ -30,8 +30,9 @@ Usage:
     # Phase 2 -- ViT-Tiny single best checkpoint
     python src/evaluate.py --phase phase2
 
-    # Phase 2 Swin-Tiny / FastViT-SA12 -- all checkpoints (overall, stage_a, stage_b)
+    # Phase 2 / 2.1 Swin-Tiny & FastViT-SA12 -- all checkpoints (overall, stage_a, stage_b)
     python src/evaluate.py --phase phase2_swin --checkpoint all
+    python src/evaluate.py --phase phase2_1_swin --checkpoint all
     python src/evaluate.py --phase phase2_fastvit --checkpoint stage_b
 
 Phase 1.2 outputs (all paths from config.yaml['phase1_2']):
@@ -567,7 +568,7 @@ class _Phase2BenchmarkSpec:
 
     dataset_phase: str
     display_name: str
-    builder: Callable[..., nn.Module]
+    builder: Callable[[Mapping[str, Any]], nn.Module]
 
 
 @dataclass(frozen=True)
@@ -593,16 +594,55 @@ class _BenchmarkTestContext:
     all_labels_6: list[int]
 
 
+def _build_swin_benchmark_model(phase_cfg: Mapping[str, Any]) -> nn.Module:
+    """Instantiate SwinTinyThermal (2.0 or 2.1) from a phase config block."""
+    raw_bottleneck_dim = phase_cfg.get('head_bottleneck_dim')
+    raw_dropout_1 = phase_cfg.get('head_dropout_1')
+    raw_dropout_2 = phase_cfg.get('head_dropout_2')
+    raw_drop_path = phase_cfg.get('drop_path_rate')
+    return build_swin_tiny(
+        model_name=str(phase_cfg['model']),
+        num_classes=int(phase_cfg['num_classes']),
+        pretrained=False,
+        dropout=float(phase_cfg['dropout']),
+        pad_width=(int(phase_cfg['pad_left']), int(phase_cfg['pad_right'])),
+        pad_height=(int(phase_cfg['pad_top']), int(phase_cfg['pad_bottom'])),
+        pool_type=str(phase_cfg.get('pool_type', 'gap')),
+        head_type=str(phase_cfg.get('head_type', 'linear')),
+        head_bottleneck_dim=int(raw_bottleneck_dim) if raw_bottleneck_dim is not None else None,
+        head_dropout_1=float(raw_dropout_1) if raw_dropout_1 is not None else None,
+        head_dropout_2=float(raw_dropout_2) if raw_dropout_2 is not None else None,
+        drop_path_rate=float(raw_drop_path) if raw_drop_path is not None else None,
+    )
+
+
+def _build_fastvit_benchmark_model(phase_cfg: Mapping[str, Any]) -> nn.Module:
+    """Instantiate FastViTThermal from a phase config block."""
+    return build_fastvit(
+        model_name=str(phase_cfg['model']),
+        num_classes=int(phase_cfg['num_classes']),
+        pretrained=False,
+        dropout=float(phase_cfg['dropout']),
+        pad_width=(int(phase_cfg['pad_left']), int(phase_cfg['pad_right'])),
+        pad_height=(int(phase_cfg['pad_top']), int(phase_cfg['pad_bottom'])),
+    )
+
+
 PHASE2_BENCHMARK_SPECS: dict[str, _Phase2BenchmarkSpec] = {
     'phase2_swin': _Phase2BenchmarkSpec(
         dataset_phase='2_swin',
         display_name='Phase 2 Swin-Tiny',
-        builder=build_swin_tiny,
+        builder=_build_swin_benchmark_model,
+    ),
+    'phase2_1_swin': _Phase2BenchmarkSpec(
+        dataset_phase='2_1_swin',
+        display_name='Phase 2.1 Swin-Tiny',
+        builder=_build_swin_benchmark_model,
     ),
     'phase2_fastvit': _Phase2BenchmarkSpec(
         dataset_phase='2_fastvit',
         display_name='Phase 2 FastViT-SA12',
-        builder=build_fastvit,
+        builder=_build_fastvit_benchmark_model,
     ),
 }
 
@@ -632,16 +672,8 @@ def resolve_checkpoint_scopes(checkpoint_arg: str) -> list[str]:
 
 
 def build_phase2_benchmark_model(phase: str, phase_cfg: Mapping[str, Any]) -> nn.Module:
-    """Instantiate Swin-Tiny or FastViT-SA12 purely from config.yaml parameters."""
-    spec = _get_phase2_benchmark_spec(phase)
-    return spec.builder(
-        model_name=str(phase_cfg['model']),
-        num_classes=int(phase_cfg['num_classes']),
-        pretrained=False,
-        dropout=float(phase_cfg['dropout']),
-        pad_width=(int(phase_cfg['pad_left']), int(phase_cfg['pad_right'])),
-        pad_height=(int(phase_cfg['pad_top']), int(phase_cfg['pad_bottom'])),
-    )
+    """Instantiate Swin-Tiny (2.0 / 2.1) or FastViT-SA12 purely from config.yaml parameters."""
+    return _get_phase2_benchmark_spec(phase).builder(phase_cfg)
 
 
 def _autocast_context(device: torch.device, use_amp: bool) -> AbstractContextManager[Any]:
@@ -1054,7 +1086,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         '--phase', type=str, default='phase1_0',
         help=(
             "Config key to use (e.g. 'phase1_0', 'phase1_1', 'phase1_2', "
-            "'phase2', 'phase2_swin', 'phase2_fastvit'). Default: phase1_0"
+            "'phase2', 'phase2_swin', 'phase2_1_swin', 'phase2_fastvit'). Default: phase1_0"
         ),
     )
     parser.add_argument(

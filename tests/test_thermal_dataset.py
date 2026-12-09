@@ -62,6 +62,14 @@ PHASE_EXPECTATIONS = (
         out_root='outputs/phase2_swin',
     ),
     PhaseConfigExpectation(
+        phase_key='phase2_1_swin',
+        model='swin_tiny_patch4_window7_224.ms_in1k',
+        resize_hw=(224, 112),
+        padding=(56, 56, 0, 0),
+        drop_last=False,
+        out_root='outputs/phase2_1_swin',
+    ),
+    PhaseConfigExpectation(
         phase_key='phase2_fastvit',
         model='fastvit_sa12.apple_in1k',
         resize_hw=(256, 128),
@@ -221,7 +229,7 @@ class TestPhase2SwinFastViTConfigAndDataset(unittest.TestCase):
         )
 
     def test_02_swin_and_fastvit_config_schemas(self) -> None:
-        """Verify phase2_swin and phase2_fastvit declare complete config schemas."""
+        """Verify phase2_swin, phase2_1_swin, and phase2_fastvit config schemas."""
         for spec in PHASE_EXPECTATIONS:
             with self.subTest(phase_key=spec.phase_key):
                 self.assertIn(spec.phase_key, self.cfg_all)
@@ -230,11 +238,26 @@ class TestPhase2SwinFastViTConfigAndDataset(unittest.TestCase):
                 self._assert_schedule_and_loader(phase_cfg, spec.drop_last)
                 self._assert_augmentation_loss_and_tta(spec.phase_key, phase_cfg)
                 self._assert_outputs(phase_cfg, spec.out_root)
+                if spec.phase_key == 'phase2_1_swin':
+                    self.assertAlmostEqual(phase_cfg['drop_path_rate'], 0.2)
+                    self.assertEqual(phase_cfg['pool_type'], 'masked_concat')
+                    self.assertEqual(phase_cfg['head_type'], 'bottleneck')
+                    self.assertEqual(phase_cfg['head_bottleneck_dim'], 256)
+                    self.assertAlmostEqual(phase_cfg['head_dropout_1'], 0.4)
+                    self.assertAlmostEqual(phase_cfg['head_dropout_2'], 0.3)
+                    self.assertEqual(phase_cfg['unfreeze_top_blocks'], 1)
+                    self.assertAlmostEqual(phase_cfg['lr_stage_b_backbone'], 2.0e-5)
+                    self.assertAlmostEqual(phase_cfg['lr_stage_b_head'], 1.0e-4)
+                elif spec.phase_key == 'phase2_swin':
+                    self.assertNotIn('lr_stage_b_backbone', phase_cfg)
+                    self.assertNotIn('lr_stage_b_head', phase_cfg)
+                    self.assertNotIn('unfreeze_top_blocks', phase_cfg)
 
     def test_03_swin_and_fastvit_dataset_outputs_and_masks(self) -> None:
-        """Verify 2_swin and 2_fastvit yield expected shapes, masks, and 3-class labels."""
+        """Verify 2_swin, 2_1_swin, and 2_fastvit yield expected shapes, masks, and 3-class labels."""
         phase_cases = [
             ('2_swin', (3, 224, 112)),
+            ('2_1_swin', (3, 224, 112)),
             ('2_fastvit', (3, 256, 128)),
         ]
         expected_split_counts = {'train': 232, 'val': 50, 'test': 52}
@@ -324,9 +347,10 @@ class TestPhase2SwinFastViTConfigAndDataset(unittest.TestCase):
                 ThermalDataset('test', self.manifest_path, augment=False, phase='2_swin')
 
     def test_08_tta_transforms_preserve_swin_and_fastvit_shapes(self) -> None:
-        """Verify build_tta_transforms accepts Swin and FastViT config blocks."""
+        """Verify build_tta_transforms accepts Swin, Swin 2.1, and FastViT config blocks."""
         for phase_name, cfg_key, expected_shape in (
             ('2_swin', 'phase2_swin', (3, 224, 112)),
+            ('2_1_swin', 'phase2_1_swin', (3, 224, 112)),
             ('2_fastvit', 'phase2_fastvit', (3, 256, 128)),
         ):
             dataset = ThermalDataset('test', self.manifest_path, augment=False, phase=phase_name)
@@ -351,6 +375,7 @@ class TestPhase2SwinFastViTConfigAndDataset(unittest.TestCase):
             'ThermalDataset [test] phase=1_2:',
             'ThermalDataset [test] phase=2:',
             'ThermalDataset [test] phase=2_swin:',
+            'ThermalDataset [test] phase=2_1_swin:',
             'ThermalDataset [test] phase=2_fastvit:',
             'torch.Size([3, 224, 112])',
             'torch.Size([3, 256, 128])',
