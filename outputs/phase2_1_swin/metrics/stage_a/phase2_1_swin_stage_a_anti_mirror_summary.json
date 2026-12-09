@@ -1,0 +1,26 @@
+{
+  "phase": "phase2_1_swin",
+  "checkpoint_scope": "stage_a",
+  "checkpoint_epoch": 2,
+  "stage_provenance": "Stage A (Linear Probe / Backbone Frozen, Epoch 2/8)",
+  "total_test_feet": 52,
+  "total_test_subjects": 26,
+  "test_accuracy": 0.673077,
+  "test_weighted_f1": 0.571022,
+  "test_macro_f1": 0.525573,
+  "high_severity_recall_pct": 100.0,
+  "low_severity_recall_pct": 0.0,
+  "healthy_recall_pct": 78.57,
+  "total_errors": 17,
+  "under_estimation_errors": 2,
+  "over_estimation_errors": 15,
+  "under_estimation_rate_pct": 11.76,
+  "anti_mirror_balanced_gate": true,
+  "beats_phase1_1_baseline_gate": true,
+  "subject_level": {
+    "both_feet_correct": 16,
+    "both_feet_wrong": 7,
+    "split_discordant": 3,
+    "subject_accuracy_pct": 61.54
+  }
+}
